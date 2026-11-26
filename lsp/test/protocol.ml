@@ -129,7 +129,7 @@ let expect_null method_ response =
   match result response with
   | Some `Null -> ()
   | Some _ | None ->
-    failf "%s returned a result without sqlgg.json: %s"
+    failf "%s returned a result without a usable sqlgg.json: %s"
       method_ (Yojson.Safe.to_string response)
 
 type 'a request = {
@@ -309,12 +309,13 @@ let test_hover executable =
     shutdown server 3;
     close_out_noerr server.input)
 
-let test_no_project executable =
+let test_unavailable_project executable ~uri ~messages =
   with_server executable (fun server ->
-    let uri = "file:///tmp/sqlgg-lsp-no-project.sql" in
     initialize server;
     did_open server ~uri ~text:"SELECT missing FROM absent;";
-    ignore (receive server (diagnostics (function [] -> true | _ :: _ -> false)));
+    ignore (receive server (diagnostics (fun entries ->
+      List.map (Yojson.Safe.Util.member "message") entries =
+      List.map (fun message -> `String message) messages)));
     let position method_ id =
       request server ~id ~method_
         document_position_params_to_yojson
@@ -339,8 +340,13 @@ let () =
   | [ _; executable; "change-versions-diagnostics" ] ->
     test_change_versions_diagnostics executable
   | [ _; executable; "hover" ] -> test_hover executable
-  | [ _; executable; "no-project" ] -> test_no_project executable
+  | [ _; executable; "no-project" ] ->
+    test_unavailable_project executable ~uri:"file:///tmp/sqlgg-lsp-no-project.sql" ~messages:[]
+  | [ _; executable; "invalid-project" ] ->
+    let config = Filename.concat (Unix.getcwd ()) "invalid-config/sqlgg.json" in
+    test_unavailable_project executable ~uri:(project_uri "invalid-config/q.sql")
+      ~messages:[ config ^ {|: invalid value "2" for ClickHouse setting join_use_nulls (expected 0 or 1)|} ]
   | _ ->
     failf
       "usage: protocol LSP \
-       {shutdown|close-clears-diagnostics|close-forgets-document|change-versions-diagnostics|hover|no-project}"
+       {shutdown|close-clears-diagnostics|close-forgets-document|change-versions-diagnostics|hover|no-project|invalid-project}"

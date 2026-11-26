@@ -38,8 +38,11 @@ let type_kind_to_sql (k : Sql.Type.kind) = match k with
     let ctors = Sql.Type.Enum_kind.Ctors.elements ctors in
     sprintf "ENUM(%s)"
       (String.concat ", " (List.map (fun c -> sprintf "'%s'" (escape_sql_string c)) ctors))
-  | (Any | StringLiteral _ | Json_path | One_or_all | Row_field _) as k ->
+  | (Any | StringLiteral _ | Json_path | One_or_all | Row_field _ | Compound (Fun _)) as k ->
     fail "cannot serialize inferred type %s for migration SQL (non-storable)"
+      (Sql.Type.show_kind k)
+  | Compound (Array _ | Map _ | Tuple _) as k ->
+    fail "cannot serialize type %s for migration SQL (containers are not supported by the migration generator yet)"
       (Sql.Type.show_kind k)
   | FloatingLiteral _ -> "FLOAT"
 
@@ -83,6 +86,8 @@ let constraint_to_sql = function
   | Unique -> Some "UNIQUE"
   | Autoincrement -> Some "AUTO_INCREMENT"
   | WithDefault | OnConflict _ | Composite _ -> None
+  | Clickhouse_column role ->
+    fail "cannot serialize a ClickHouse %s column for migration" (Sql.Constraint.show_clickhouse_column role)
 
 let alter_action_attr_to_sql ~default_sql_lookup (col : Sql.Alter_action_attr.t) =
   let name = quote_id col.name.value in

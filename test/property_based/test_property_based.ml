@@ -12,15 +12,32 @@ let arb_type =
   let open QCheck.Gen in
   let simple = Type.[ Int; UInt64; Text; Blob; Float; Bool; Datetime; Json; Json_path; One_or_all; Any ] in
   let ctors = list_size (int_range 1 3) (any_of [ "a"; "b"; "c" ]) in
-  let kind = oneof [
+  let scalar_kind = oneof [
     any_of simple;
     map2 (fun ctors is_closed -> Type.Union { ctors = Type.Enum_kind.make ctors; is_closed }) ctors bool;
     map (fun s -> Type.StringLiteral s) (any_of [ "a"; "b"; "{}" ]);
     map (fun f -> Type.FloatingLiteral f) (any_of [ 0.; 1.5 ]);
     map2 (fun precision scale -> Type.Decimal { precision; scale }) (option (int_range 1 10)) (option (int_range 0 4));
   ] in
+  let nullability_gen = any_of Type.[ Nullable; Strict; Depends ] in
   QCheck.make ~print:Type.show
-    (map2 (fun t nullability -> { Type.t; nullability }) kind (any_of Type.[ Nullable; Strict; Depends ]))
+    (sized_size (int_range 0 4)
+       (fix (fun self depth ->
+          let scalar = map2 (fun t n -> { Type.t; nullability = n }) scalar_kind nullability_gen in
+          if depth <= 0 then scalar
+          else
+            let child = self (depth - 1) in
+            let children = list_size (int_range 1 3) child in
+            let compound fields =
+              map2 (fun fields n -> Type.{ t = Compound fields; nullability = n }) fields nullability_gen
+            in
+            oneof_weighted [
+              8, scalar;
+              3, compound (map (fun t -> Type.Compound.Array t) child);
+              2, compound (map2 (fun k v -> Type.Compound.Map (k, v)) child child);
+              2, compound (map (fun ts -> Type.Compound.Tuple ts) children);
+              2, compound (map2 (fun args ret -> Type.Compound.Fun (args, ret)) children child);
+            ])))
 
 let same_result a b =
   match a, b with
@@ -80,10 +97,14 @@ let test_meta_laws = List.map qcheck [
     arb_meta (fun a -> Meta.equal (Meta.shared [ a; Meta.empty () ]) a);
 ]
 
-let enums_of_different_shape a b =
+let rec enums_of_different_shape a b =
   match a.Type.t, b.Type.t with
   | Type.Union x, Type.Union y -> not (Type.Enum_kind.Ctors.equal x.ctors y.ctors)
-  | _ -> false
+  | x, y ->
+    match Type.matching_compounds x y with
+    | Some fields ->
+      Type.Compound.fold (fun found (x, y) -> found || enums_of_different_shape x y) false fields
+    | None -> false
 
 let test_type_laws = List.map qcheck [
   (* TODO enums of different shape are excluded: we keep one direction failing on purpose,
@@ -96,6 +117,53 @@ let test_type_laws = List.map qcheck [
   QCheck.Test.make ~count:2000 ~name:"common_type is idempotent"
     arb_type
     (fun a -> same_result (Type.common_type a a) (Some a));
+  QCheck.Test.make ~count:2000 ~name:"common_type is associative for non-literal types where both orders are defined"
+    (QCheck.triple arb_type arb_type arb_type)
+    (fun (a, b, c) ->
+      let rec contains_literal Type.{ t; _ } =
+        match t with
+        | StringLiteral _ | FloatingLiteral _ -> true
+        | Compound fields ->
+          Type.Compound.fold (fun found field -> found || contains_literal field) false fields
+        | Int | UInt64 | Text | Blob | Float | Bool | Datetime | Decimal _
+        | Union _ | Json_path | One_or_all | Json | Any | Row_field _ -> false
+      in
+      QCheck.assume (not (contains_literal a || contains_literal b || contains_literal c));
+      let left = Stdlib.Option.bind (Type.common_type a b) (fun ab -> Type.common_type ab c) in
+      let right = Stdlib.Option.bind (Type.common_type b c) (fun bc -> Type.common_type a bc) in
+      QCheck.assume (Option.is_some left && Option.is_some right);
+      same_result left right);
+  QCheck.Test.make ~count:2000 ~name:"Array lifts common_type structurally"
+    (QCheck.pair arb_type arb_type)
+    (fun (a, b) ->
+      same_result
+        (Type.common_type Type.(strict (Compound (Array a))) Type.(strict (Compound (Array b))))
+        (Option.map (fun element -> Type.(strict (Compound (Array element)))) (Type.common_type a b)));
+  QCheck.Test.make ~count:2000 ~name:"Map lifts common_type componentwise"
+    (QCheck.pair (QCheck.pair arb_type arb_type) (QCheck.pair arb_type arb_type))
+    (fun ((ka, va), (kb, vb)) ->
+      let expected =
+        match Type.common_type ka kb, Type.common_type va vb with
+        | Some key, Some value -> Some Type.(strict (Compound (Map (key, value))))
+        | None, _ | _, None -> None
+      in
+      same_result
+        (Type.common_type Type.(strict (Compound (Map (ka, va)))) Type.(strict (Compound (Map (kb, vb)))))
+        expected);
+  QCheck.Test.make ~count:2000 ~name:"Tuple rejects unequal arities"
+    (QCheck.pair arb_type arb_type)
+    (fun (a, b) ->
+      Option.is_none
+        (Type.common_type
+           Type.(strict (Compound (Tuple [a])))
+           Type.(strict (Compound (Tuple [a; b])))));
+  QCheck.Test.make ~count:2000 ~name:"Fun rejects unequal arities"
+    (QCheck.pair arb_type arb_type)
+    (fun (a, b) ->
+      Option.is_none
+        (Type.common_type
+           Type.(strict (Compound (Fun ([a], b))))
+           Type.(strict (Compound (Fun ([a; b], b))))));
   QCheck.Test.make ~count:2000 ~name:"subtype and supertype are defined together"
     (QCheck.pair arb_type arb_type)
     (fun (a, b) -> Bool.equal (Option.is_some (Type.subtype a b)) (Option.is_some (Type.supertype a b)));
@@ -111,6 +179,105 @@ let test_type_laws = List.map qcheck [
       match Type.common_type a b with
       | Some r -> not (Type.is_strict a && Type.is_strict b) || Type.is_strict r
       | None -> true);
+]
+
+let test_type_template_laws = List.map qcheck [
+  QCheck.Test.make ~count:2000 ~name:"binding Array('a) recovers its element type"
+    arb_type
+    (fun element ->
+      match Type.Template.bind_all Type.Template.empty
+              [(Type.(Compound_of (Array (Var 0))), Type.(strict (Compound (Array element))))] with
+      | Ok substitution ->
+        begin match Type.Template.instantiate substitution (Type.Var 0) with
+        | Ok inferred -> Type.equal inferred element
+        | Error _ -> false
+        end
+      | Error _ -> false);
+  QCheck.Test.make ~count:2000 ~name:"binding rejects a different constructor"
+    (QCheck.pair arb_type arb_type)
+    (fun (key, value) ->
+      match Type.Template.bind_all Type.Template.empty
+              [(Type.(Compound_of (Array (Var 0))), Type.(strict (Compound (Map (key, value)))))] with
+      | Error _ -> true
+      | Ok _ -> false);
+  QCheck.Test.make ~count:1 ~name:"instantiation rejects an unbound variable"
+    arb_type
+    (fun _ ->
+      match Type.Template.instantiate Type.Template.empty (Type.Var 0) with
+      | Error (Type.Template.Unbound_variable 0) -> true
+      | Error (Type.Template.Unbound_variable _)
+      | Error (Type.Template.Constructor_mismatch _)
+      | Error (Type.Template.Variable_mismatch _)
+      | Ok _ -> false);
+]
+
+let test_join_padding_laws =
+  let column typ =
+    let extra = if Type.is_strict typ then Constraints.singleton Constraint.NotNull else Constraints.empty in
+    { Schema.Source.Attr.attr = make_attribute' ~extra "c" typ; sources = [ Sql.make_table_name "padded" ] }
+  in
+  let join ~outer_join_padding ~nullable_scope kind typ =
+    match Schema.Join.join ~outer_join_padding ~nullable_scope kind Schema.Join.Default [] [ column typ ] with
+    | [ joined ] -> joined.Schema.Source.Attr.attr
+    | [] | _ :: _ :: _ -> failwith "a single-column cross join must keep exactly one column"
+  in
+  let rec clickhouse_representable ({ Type.t; _ } as typ) =
+    match Type.compound_of_kind t with
+    | None -> true
+    | Some fields ->
+      not (Type.is_nullable typ)
+      && Type.Compound.fold (fun valid field -> valid && clickhouse_representable field) true fields
+  in
+  let policies =
+    QCheck.pair
+      (QCheck.make (any_of Sql_semantics.Outer_join_padding.all))
+      (QCheck.make (any_of Sql_semantics.Nullable_scope.all))
+  in
+  let outer_kinds = QCheck.make (any_of Schema.Join.[ Left; Right; Full ]) in
+  List.map qcheck [
+    QCheck.Test.make ~count:2000 ~name:"outer join padding only widens nullability and keeps the constructor"
+      (QCheck.triple policies outer_kinds arb_type)
+      (fun ((outer_join_padding, nullable_scope), kind, typ) ->
+        let padded = (join ~outer_join_padding ~nullable_scope kind typ).domain in
+        Type.equal_kind padded.t typ.t && (not (Type.is_nullable typ) || Type.is_nullable padded));
+    QCheck.Test.make ~count:2000 ~name:"type-default padding and inner joins leave a column unchanged"
+      (QCheck.pair policies arb_type)
+      (fun ((outer_join_padding, nullable_scope), typ) ->
+        let original = (column typ).attr in
+        equal_attr original
+          (join ~outer_join_padding:Sql_semantics.Outer_join_padding.Type_default ~nullable_scope
+             Schema.Join.Left typ)
+        && equal_attr original (join ~outer_join_padding ~nullable_scope Schema.Join.Inner typ));
+    QCheck.Test.make ~count:2000 ~name:"SQL NULL padding over every type makes the padded column nullable"
+      (QCheck.pair (QCheck.make (any_of Schema.Join.[ Left; Full ])) arb_type)
+      (fun (kind, typ) ->
+        Type.is_nullable
+          (join ~outer_join_padding:Sql_semantics.Outer_join_padding.Null
+             ~nullable_scope:Sql_semantics.Nullable_scope.Any_type kind typ).domain);
+    QCheck.Test.make ~count:2000 ~name:"scalar-only nullability keeps ClickHouse-representable types representable"
+      (QCheck.triple policies outer_kinds arb_type)
+      (fun ((outer_join_padding, _), kind, typ) ->
+        QCheck.assume (clickhouse_representable typ);
+        clickhouse_representable
+          (join ~outer_join_padding ~nullable_scope:Sql_semantics.Nullable_scope.Scalar_types kind typ).domain);
+    QCheck.Test.make ~count:2000 ~name:"a padded column never keeps NOT NULL on a nullable type"
+      (QCheck.triple policies outer_kinds arb_type)
+      (fun ((outer_join_padding, nullable_scope), kind, typ) ->
+        let padded = join ~outer_join_padding ~nullable_scope kind typ in
+        not (Type.is_nullable padded.domain && Constraints.mem Constraint.NotNull padded.extra));
+  ]
+
+let test_function_catalog = [
+  "exposes ClickHouse functions to completion" >:: (fun () ->
+    let functions =
+      Dialect_semantics.function_names (Dialect_semantics.default Dialect.ClickHouse)
+    in
+    List.iter
+      (fun name -> assert_bool name (List.mem name functions))
+      ["arrayMap"; "arrayFilter"; "arraySum"; "anyLast"; "JSONExtractString"; "toDayOfWeek"; "has"; "length"];
+    let names = List.map String.lowercase_ascii functions in
+    assert_equal ~msg:"names are unique ignoring case"
+      (List.length names) (List.length (List.sort_uniq String.compare names)));
 ]
 
 module Narrowing_model = struct
@@ -147,11 +314,11 @@ module Narrowing_model = struct
   let is_not_null a = call (Comparison Is_not_null) [ a ]
   let subquery =
     let select =
-      { source_pos = None; columns = []; from = None; where = None;
+      { source_pos = None; columns = []; from = None; array_join = []; prewhere = None; where = None;
         group = []; having = None }
     in
-    SelectExpr ({ select_complete = { select = select, []; order = []; limit = None;
-                                      select_row_locking = None }; cte = None }, `AsValue)
+    SelectExpr ({ select_complete = { select = select, []; order = []; limit_by = None; limit = None;
+                                      select_row_locking = None; settings = [] }; cte = None }, `AsValue)
 
   let like a b = call Like [ a; b ]
   let like_escape a b esc = call Like_escape [ like a b; esc ]
@@ -168,13 +335,13 @@ module Narrowing_model = struct
 
   let binary_comparisons = [ Comp_equal; Comp_num_eq; Comp_num_cmp; Comp_text_cmp; Not_distinct_op ]
 
-  let narrowed e =
+  let narrowed null_in_membership e =
     let resolve (c : col_name) : table_name Schema.Source.Attr.t option =
       column_of_ref c |> Option.map (fun i ->
         let (tn, name) = columns.(i) in
         { Schema.Source.Attr.attr = make_attribute' name Type.(nullable Int); sources = [ tn ] })
     in
-    (Narrowing.narrow_columns ~resolve ~constrains:(fun _ -> true) e)
+    (Narrowing.narrow_columns ~null_in_membership ~resolve ~constrains:(fun _ -> true) e)
       .Narrowing.Attr_refinement.not_null
 
   let any_of l = QCheck2.Gen.(oneof (List.map return l))
@@ -252,7 +419,10 @@ module Narrowing_model = struct
   type element = Equal | Distinct | Null
   type in_side = Empty_list | One_tuple of element list
 
-  type row = { cols : int option array; sub : int option list; in_side : in_side }
+  type row = {
+    cols : int option array; sub : int option list; in_side : in_side;
+    membership : Sql_semantics.Null_in_membership.t;
+  }
 
   let in_sides arity =
     let rec patterns n =
@@ -267,7 +437,7 @@ module Narrowing_model = struct
       | InChoice (_, _, Fun { kind = Membership; parameters = _ :: _; _ }) -> 1
       | InTupleList { value = { exprs; _ }; _ } -> List.length exprs
       | Value _ | Param _ | Inparam _ | Choices _ | InChoice _ | Fun _ | SelectExpr _
-      | Column _ | OptionActions _ | Case _ | Of_values _ -> 0
+      | Column _ | OptionActions _ | Case _ | Of_values _ | Lambda _ -> 0
     in
     List.fold_left (fun acc e -> max acc (max_in_arity e)) own (Sql.sub_exprs e)
 
@@ -284,10 +454,17 @@ module Narrowing_model = struct
 
   let in_side_holds row values =
     let compare_element element x =
-      match x, element with
-      | None, _ | Some _, Null -> None
-      | Some _, Equal -> Some true
-      | Some _, Distinct -> Some false
+      match row.membership, x, element with
+      | Sql_semantics.Null_in_membership.Null_is_unknown, None, (Equal | Distinct | Null)
+      | Sql_semantics.Null_in_membership.Null_is_unknown, Some _, Null -> None
+      | Sql_semantics.Null_in_membership.Null_matches_nothing, None, (Equal | Distinct | Null)
+      | Sql_semantics.Null_in_membership.(Null_matches_nothing | Null_matches_null), Some _, Null
+      | Sql_semantics.Null_in_membership.Null_matches_null, None, (Equal | Distinct) -> Some false
+      | Sql_semantics.Null_in_membership.Null_matches_null, None, Null -> Some true
+      | Sql_semantics.Null_in_membership.(Null_is_unknown | Null_matches_nothing | Null_matches_null),
+        Some _, Equal -> Some true
+      | Sql_semantics.Null_in_membership.(Null_is_unknown | Null_matches_nothing | Null_matches_null),
+        Some _, Distinct -> Some false
     in
     match row.in_side with
     | Empty_list -> Some false
@@ -308,7 +485,7 @@ module Narrowing_model = struct
       in
       taken branches
     | Value _ -> None
-    | Fun _ | Param _ | Inparam _ | Choices _ | InChoice _ | SelectExpr _
+    | Fun _ | Param _ | Inparam _ | Choices _ | InChoice _ | SelectExpr _ | Lambda _
     | InTupleList _ | OptionActions _ | Of_values _ as e ->
       failwith ("oracle: not a scalar: " ^ Format.asprintf "%a" Sql.pp_expr e)
 
@@ -331,6 +508,15 @@ module Narrowing_model = struct
     | Is_null | Is_not_null -> failwith "oracle: unary comparison used as a binary one"
 
   and eval_condition row e =
+    let member x candidates =
+      match row.membership with
+      | Sql_semantics.Null_in_membership.Null_is_unknown ->
+        List.fold_left (fun acc c -> kleene_or acc (kleene_cmp Comp_equal x c)) (Some false) candidates
+      | Sql_semantics.Null_in_membership.Null_matches_nothing ->
+        Some (Option.is_some x && List.exists (Stdlib.Option.equal Int.equal x) candidates)
+      | Sql_semantics.Null_in_membership.Null_matches_null ->
+        Some (List.exists (Stdlib.Option.equal Int.equal x) candidates)
+    in
     match e with
     | Fun { kind = Comparison ((Comp_equal | Comp_num_eq | Comp_num_cmp | Comp_text_cmp
                                | Not_distinct_op) as op); parameters = [ a; b ]; _ } ->
@@ -346,12 +532,9 @@ module Narrowing_model = struct
       (match eval_condition row a, eval_condition row b with Some a, Some b -> Some (a <> b) | _ -> None)
     | Fun { kind = Negation; parameters = [ a ]; _ } -> Option.map not (eval_condition row a)
     | Fun { kind = Membership; parameters = [ x; SelectExpr _ ]; _ } ->
-      let x = eval_scalar row x in
-      List.fold_left (fun acc v -> kleene_or acc (kleene_cmp Comp_equal x v)) (Some false) row.sub
+      member (eval_scalar row x) row.sub
     | Fun { kind = Membership; parameters = x :: candidates; _ } ->
-      let x = eval_scalar row x in
-      List.fold_left (fun acc c -> kleene_or acc (kleene_cmp Comp_equal x (eval_scalar row c)))
-        (Some false) candidates
+      member (eval_scalar row x) (List.map (eval_scalar row) candidates)
     | Fun { kind = Range; parameters = [ x; lo; hi ]; _ } ->
       kleene_and (strict_binop ( >= ) row x lo) (strict_binop ( <= ) row x hi)
     | InChoice (_, kind, Fun { kind = Membership; parameters = x :: _; _ }) ->
@@ -360,6 +543,8 @@ module Narrowing_model = struct
     | InTupleList { value = { exprs; kind_in_tuple_list; _ }; _ } ->
       let member = in_side_holds row (List.map (eval_scalar row) exprs) in
       begin match kind_in_tuple_list with `In -> member | `NotIn -> Option.map not member end
+    | Fun { kind = Quantified_comparison { op = Comp_equal; quantifier = `Any }; parameters = x :: _; _ } ->
+      member (eval_scalar row x) row.sub
     | Fun { kind = Quantified_comparison { op; quantifier }; parameters = x :: _; _ } ->
       let x = eval_scalar row x in
       let fold combine unit = List.fold_left (fun acc v -> combine acc (kleene_cmp op x v)) unit row.sub in
@@ -373,7 +558,7 @@ module Narrowing_model = struct
         | b :: rest -> if guard row case b = Some true then eval_condition row b.then_ else taken rest
       in
       taken branches
-    | Fun _ | Value _ | Param _ | Inparam _ | Choices _ | InChoice _ | SelectExpr _
+    | Fun _ | Value _ | Param _ | Inparam _ | Choices _ | InChoice _ | SelectExpr _ | Lambda _
     | OptionActions _ | Column _ | Of_values _ as e ->
       failwith ("oracle: not a condition: " ^ Format.asprintf "%a" Sql.pp_expr e)
 
@@ -388,12 +573,9 @@ module Narrowing_model = struct
     | Fun ({ kind = Like_escape; parameters = [ Fun ({ kind = Like; parameters = [ a; b ]; _ } as inner); esc ]; _ } as f) ->
       List.concat_map (fun a ->
         List.concat_map (fun b ->
-          List.concat_map (fun esc ->
-            let node = Fun { f with parameters = [ Fun { inner with parameters = [ a; b ] }; esc ] } in
-            [ node; neg node ]) (disambiguate esc)) (disambiguate b)) (disambiguate a)
-    | Fun ({ kind = Membership | Range | Like | Like_escape; _ } as f) ->
-      List.concat_map (fun parameters ->
-        let node = Fun { f with parameters } in [ node; neg node ]) (cartesian f.parameters)
+          List.map (fun esc ->
+            Fun { f with parameters = [ Fun { inner with parameters = [ a; b ] }; esc ] })
+            (disambiguate esc)) (disambiguate b)) (disambiguate a)
     | Fun ({ parameters; _ } as f) ->
       List.map (fun parameters -> Fun { f with parameters }) (cartesian parameters)
     | InChoice (id, kind, Fun ({ kind = Membership; parameters = x :: rest; _ } as f)) ->
@@ -419,7 +601,7 @@ module Narrowing_model = struct
         (opt case)
     | e -> [ e ]
 
-  let rows_for arity =
+  let rows_for membership arity =
     let rec tuples values n =
       if n = 0 then [ [] ]
       else List.concat_map (fun v -> List.map (List.cons v) (tuples values (n - 1))) values
@@ -428,7 +610,7 @@ module Narrowing_model = struct
     let subs = [ []; [ Some 0 ]; [ Some 1 ]; [ None ]; [ Some 0; None ]; [ Some 0; Some 1 ] ] in
     List.concat_map (fun cols ->
       List.concat_map (fun sub ->
-        List.map (fun in_side -> { cols; sub; in_side }) (in_sides arity)) subs) cols
+        List.map (fun in_side -> { cols; sub; in_side; membership }) (in_sides arity)) subs) cols
 
   let show = Format.asprintf "%a" Sql.pp_expr
 
@@ -442,7 +624,7 @@ module Narrowing_model = struct
     | Case { value = { case = Some _; branches; else_ }; _ } ->
       List.map (fun b -> b.then_) branches @ opt else_
     | Choices (_, alternatives) -> List.filter_map (fun c -> c.Sql.body) alternatives
-    | Fun _ | Value _ | Param _ | Inparam _ | InChoice _ | SelectExpr _ | Column _
+    | Fun _ | Value _ | Param _ | Inparam _ | InChoice _ | SelectExpr _ | Column _ | Lambda _
     | InTupleList _ | OptionActions _ | Of_values _ -> []
 
   let any_condition = QCheck2.Gen.(set_shrink shrink (sized_size (int_range 0 3) gen_cond))
@@ -462,13 +644,13 @@ module Narrowing_model = struct
 
   let column_set l = let a = Array.make n_columns false in List.iter (fun i -> a.(i) <- true) l; a
 
-  let marks_only_non_null e =
-    let promised = marked_columns (narrowed e) in
+  let marks_only_non_null (membership, e) =
+    let promised = marked_columns (narrowed membership e) in
     let promised_null row = List.find_opt (fun i -> row.cols.(i) = None) promised in
     let broken =
       if promised = [] then None
       else
-        let rows = rows_for (max_in_arity e) in
+        let rows = rows_for membership (max_in_arity e) in
         List.find_map (fun instance ->
           List.find_map (fun row ->
             match promised_null row with
@@ -498,7 +680,7 @@ module Narrowing_model = struct
     | Fun { parameters; _ } -> List.fold_left mentions acc parameters
     | InChoice (_, _, e) -> mentions acc e
     | InTupleList { value = { exprs; _ }; _ } -> List.fold_left mentions acc exprs
-    | Case _ | Value _ | Param _ | Inparam _ | Choices _ | SelectExpr _
+    | Case _ | Value _ | Param _ | Inparam _ | Choices _ | SelectExpr _ | Lambda _
     | OptionActions _ | Of_values _ -> acc
 
   let rec gen_strict_scalar depth =
@@ -528,9 +710,9 @@ module Narrowing_model = struct
            if depth <= 0 then atom
            else oneof_weighted [ 2, atom; 3, map2 conj (self (depth - 1)) (self (depth - 1)) ])))
 
-  let marks_every_non_null e =
+  let marks_every_non_null (membership, e) =
     let expected = column_set (mentions [] e) in
-    let got = column_set (marked_columns (narrowed e)) in
+    let got = column_set (marked_columns (narrowed membership e)) in
     if expected = got then true
     else
       QCheck2.Test.fail_reportf
@@ -669,14 +851,23 @@ let test_template_laws = [
     Template_model.any_cond Template_model.resolves_to_source);
 ]
 
-let test_narrowing_laws = [
-  qcheck (QCheck2.Test.make ~count:2000 ~print:Narrowing_model.show
-    ~name:"soundness: where Kleene reads the condition TRUE, every column narrowing marked is non-NULL"
-    Narrowing_model.any_condition Narrowing_model.marks_only_non_null);
-  qcheck (QCheck2.Test.make ~count:1000 ~print:Narrowing_model.show
-    ~name:"completeness: on ANDed strict atoms, narrowing marks every column Kleene forces non-NULL"
-    Narrowing_model.any_strict_conjunction Narrowing_model.marks_every_non_null);
-]
+let test_narrowing_laws =
+  let print (membership, e) =
+    sprintf "%s under %s" (Narrowing_model.show e) (Sql_semantics.Null_in_membership.show membership)
+  in
+  [
+    qcheck (QCheck2.Test.make ~count:3000 ~print
+      ~name:"soundness: where the membership semantics reads the condition TRUE, every column narrowing marked is non-NULL"
+      QCheck2.Gen.(pair (Narrowing_model.any_of Sql_semantics.Null_in_membership.all) Narrowing_model.any_condition)
+      Narrowing_model.marks_only_non_null);
+    qcheck (QCheck2.Test.make ~count:1000 ~print
+      ~name:"completeness: where IN rejects NULL operands, ANDed strict atoms narrow every column they mention"
+      QCheck2.Gen.(pair
+        (Narrowing_model.any_of Sql_semantics.Null_in_membership.
+          [ Null_is_unknown; Null_matches_nothing ])
+        Narrowing_model.any_strict_conjunction)
+      Narrowing_model.marks_every_non_null);
+  ]
 
 module Source_parameter_oracle = struct
   type column = { cname : string; kind : string; nullable : bool }
@@ -720,10 +911,10 @@ module Source_parameter_oracle = struct
 
   let load tables =
     Compile.reset ();
-    List.iter (fun table -> ignore (Syntax.parse (ddl table))) tables
+    List.iter (fun table -> ignore (Syntax.parse Test_helpers.semantics (ddl table))) tables
 
   let compiled sql =
-    match Syntax.parse sql with
+    match Syntax.parse Test_helpers.semantics sql with
     | r -> Some r
     | exception (Failure _ | Schema.Error _ | Prelude.At (_, (Failure _ | Schema.Error _))) -> None
 
@@ -868,7 +1059,7 @@ module Source_parameter_order = struct
           | [ Attr a ] -> a.value.domain
           | [] | [ Dynamic _ ] | _ :: _ :: _ -> QCheck2.Test.fail_report "one result column expected"
         in
-        if same_kind (result full) (result (Syntax.parse "SELECT s.c FROM t AS s")) then Exact else Conservative
+        if same_kind (result full) (result (Syntax.parse Test_helpers.semantics "SELECT s.c FROM t AS s")) then Exact else Conservative
     in
     let same (a : Type.t) (b : Type.t) =
       Type.equal a b || same_kind a b && (Type.equal_nullability a.nullability b.nullability || Type.equal_kind b.t Json)
@@ -888,7 +1079,10 @@ let test_source_parameter_oracle = [
 let () =
   let suite = "qcheck laws" >::: [
     "test_type_laws" >::: test_type_laws;
+    "test_type_template_laws" >::: test_type_template_laws;
     "test_meta_laws" >::: test_meta_laws;
+    "test_join_padding_laws" >::: test_join_padding_laws;
+    "test_function_catalog" >::: test_function_catalog;
     "test_narrowing_laws" >::: test_narrowing_laws;
     "test_template_laws" >::: test_template_laws;
     "test_source_parameter_oracle" >::: test_source_parameter_oracle;

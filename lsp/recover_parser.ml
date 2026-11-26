@@ -12,13 +12,17 @@ type stop =
 
 type trace = { seen : lexeme list; recovery : bool; tables : string list; sources : Sql.source list }
 
-type run = { trace : trace; stop : stop }
+type run = { trace : trace; stop : stop; parse : Parser_state.parse }
 
 let lexbuf_of sql =
   Parser_state.mode_normal ();
   Lexing.from_string sql
 
-let make_lexeme lexbuf token = { token; pos = Sql_lexer.pos lexbuf }
+let next_lexeme semantics lexbuf =
+  match Sql_lexer.parse_rule semantics lexbuf with
+  | exception (Out_of_memory as exn) -> raise exn
+  | exception _ -> None
+  | token -> Some { token; pos = Sql_lexer.pos lexbuf }
 
 let position offset = { Lexing.dummy_pos with pos_cnum = offset }
 
@@ -43,11 +47,12 @@ let protect_mode f =
   let mode = !Parser_state.mode in
   Fun.protect ~finally:(fun () -> Parser_state.mode := mode) f
 
-let run sql offset =
+let run semantics sql offset =
   let max_recovery_states = 4 in
   let max_recovery_skips = 3 in
   let lexbuf = lexbuf_of sql in
-  Parser_state.with_lexbuf lexbuf @@ fun () ->
+  let parse = { Parser_state.lexbuf; semantics } in
+  Parser_state.with_parse parse @@ fun () ->
   let rec settle (acc : trace) = function
     | I.Shifting _ as checkpoint -> settle acc (I.resume checkpoint)
     | I.AboutToReduce _ as checkpoint ->
@@ -78,16 +83,11 @@ let run sql offset =
           seen = List.rev acc.seen;
           tables = List.rev acc.tables;
           sources = List.rev acc.sources };
-      stop }
-  in
-  let next_lexeme lexbuf =
-    match Sql_lexer.parse_rule lexbuf with
-    | exception (Out_of_memory as exn) -> raise exn
-    | exception _ -> None
-    | token -> Some (make_lexeme lexbuf token)
+      stop;
+      parse }
   in
   let rec loop (acc : trace) env =
-    match next_lexeme lexbuf with
+    match next_lexeme semantics lexbuf with
     | None -> finish acc Fail
     | Some lexeme when snd lexeme.pos > offset -> finish acc (Pause (env, lexeme))
     | Some lexeme -> feed { acc with seen = lexeme :: acc.seen } env lexeme
@@ -120,7 +120,7 @@ let run sql offset =
         | Some env -> feed acc env lexeme
         | None when Int.equal n 0 -> finish acc Fail
         | None ->
-          match next_lexeme lexbuf with
+          match next_lexeme semantics lexbuf with
           | None -> finish acc Fail
           | Some lexeme -> skip (n - 1) { acc with seen = lexeme :: acc.seen } lexeme
     in
@@ -132,16 +132,17 @@ let run sql offset =
   | `Accept (acc, stmt) -> finish acc (Complete stmt)
   | `Reject -> finish empty Fail
 
-let tokens sql =
+let tokens semantics sql =
   let lexbuf = lexbuf_of sql in
   List.of_seq @@ Seq.of_dispenser (fun () ->
-    match Sql_lexer.parse_rule lexbuf with
-    | exception _ | EOF -> None
-    | token -> Some (make_lexeme lexbuf token))
+    match next_lexeme semantics lexbuf with
+    | Some { token = EOF; _ } | None -> None
+    | Some _ as next -> next)
 
 let accepts run token =
   match run.stop with
   | Pause (env, { pos = (start, _); _ }) ->
+    Parser_state.with_parse run.parse @@ fun () ->
     protect_mode (fun () ->
       I.acceptable (I.input_needed env) token (position start))
   | Complete _ | Fail -> false
@@ -172,7 +173,10 @@ let slot ?next run =
         end
       | I.HandlingError _ | I.Accepted _ | I.Rejected -> acc
     in
-    try loop ~after_shift:false [] [ IDENT ""; follow ] checkpoint with
+    try
+      Parser_state.with_parse run.parse @@ fun () ->
+      loop ~after_shift:false [] [ IDENT ""; follow ] checkpoint
+    with
     | Out_of_memory as exn -> raise exn
     | _ -> []
   in

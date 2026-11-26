@@ -28,7 +28,7 @@ module Pos = struct
     find_innermost_by_opt contains offset candidates
 end
 
-type 'a located  = { value : 'a; pos : Pos.t } [@@deriving show, make, eq, json, jsonschema]
+type 'a located  = { value : 'a; pos : Pos.t } [@@deriving show, make, map, eq, json, jsonschema]
 type 'a collated = { collated: 'a; collation: string located option } [@@deriving show, make, eq, json, jsonschema]
 
 let dummy_pos : Pos.t = (0, 0)
@@ -59,6 +59,55 @@ struct
   type row_field = { source_parameter : string; column : string }
     [@@deriving eq, ord, show{with_path=false}, json, jsonschema]
 
+  type nullability =
+  | Nullable (** can be NULL *)
+  | Strict (** cannot be NULL *)
+  | Depends (** unknown, to be determined *)
+  | Nullable_as of row_field list
+  [@@deriving eq, show{with_path=false}, json, jsonschema] [@@compact_variants]
+
+  (* The type constructors, shared by ground types and signature templates. *)
+  module Compound = struct
+    type 'a t = Array of 'a | Map of 'a * 'a | Tuple of 'a list | Fun of 'a list * 'a
+    [@@deriving eq, iter, map, fold, json, jsonschema] [@@compact_variants]
+
+    let show show_item =
+      let show_items items = String.concat ", " (List.map show_item items) in
+      function
+      | Array element -> sprintf "Array(%s)" (show_item element)
+      | Map (key, value) -> sprintf "Map(%s, %s)" (show_item key) (show_item value)
+      | Tuple elements -> sprintf "Tuple(%s)" (show_items elements)
+      | Fun (args, ret) -> sprintf "(%s) -> %s" (show_items args) (show_item ret)
+
+    let pp pp_item pf compound =
+      Format.pp_print_string pf (show (Format.asprintf "%a" pp_item) compound)
+
+    let zip pair left right =
+      match left, right with
+      | Array a, Array b -> Some (Array (pair a b))
+      | Map (ka, va), Map (kb, vb) -> Some (Map (pair ka kb, pair va vb))
+      | Tuple a, Tuple b when List.compare_lengths a b = 0 ->
+        Some (Tuple (List.map2 pair a b))
+      | Fun (aa, ra), Fun (ab, rb) when List.compare_lengths aa ab = 0 ->
+        Some (Fun (List.map2 pair aa ab, pair ra rb))
+      | (Array _ | Map _ | Tuple _ | Fun _), _ -> None
+
+    let traverse visit =
+      let rec many = function
+        | [] -> Ok []
+        | x :: xs ->
+          Result.bind (visit x) (fun x -> Result.map (List.cons x) (many xs))
+      in
+      function
+      | Array x -> Result.map (fun x -> Array x) (visit x)
+      | Map (k, v) ->
+        Result.bind (visit k) (fun k -> Result.map (fun v -> Map (k, v)) (visit v))
+      | Tuple xs -> Result.map (fun xs -> Tuple xs) (many xs)
+      | Fun (xs, r) ->
+        Result.bind (many xs) (fun xs -> Result.map (fun r -> Fun (xs, r)) (visit r))
+  end
+
+  (* Ground types carry nullability independently at every recursive node. *)
   type kind =
     | Int
     | UInt64
@@ -76,10 +125,22 @@ struct
     | Json
     | Any (* FIXME - Top and Bottom ? *)
     | Row_field of row_field
-    [@@deriving eq, show{with_path=false}, json, jsonschema] [@@compact_variants]
+    | Compound of t Compound.t
+    [@@compact_variants]
     (* TODO NULL is currently typed as Any? which actually is a misnormer *)
+  and t = { t : kind; nullability : nullability; }[@@deriving eq, show{with_path=false}, json, jsonschema]
 
-    let show_kind = function
+  let compound_of_kind = function
+    | Compound compound -> Some compound
+    | Int | UInt64 | Text | Blob | Float | Bool | Datetime | Decimal _ | Union _
+    | StringLiteral _ | FloatingLiteral _ | Json_path | One_or_all | Json | Any | Row_field _ -> None
+
+  let matching_compounds x y =
+    match compound_of_kind x, compound_of_kind y with
+    | Some left, Some right -> Compound.zip (fun left right -> left, right) left right
+    | None, _ | _, None -> None
+
+    let rec show_kind = function
       | Union { ctors; _ } -> sprintf "Union (%s)" (String.concat "| " (Enum_kind.Ctors.elements ctors))
       | StringLiteral l -> sprintf "StringLiteral (%s)" l
       | FloatingLiteral f -> sprintf "FloatingLiteral (%g)" f
@@ -87,16 +148,11 @@ struct
       | Decimal { precision = Some p; scale = None } -> sprintf "Decimal(%d)" p
       | Decimal _ -> "Decimal"
       | Row_field { source_parameter; column } -> sprintf "@%s.%s" source_parameter column
-      | k -> show_kind k
-
-  type nullability =
-  | Nullable (** can be NULL *)
-  | Strict (** cannot be NULL *)
-  | Depends (** unknown, to be determined *)
-  | Nullable_as of row_field list
-  [@@deriving eq, show{with_path=false}, json, jsonschema] [@@compact_variants]
-
-  type t = { t : kind; nullability : nullability; }[@@deriving eq, show{with_path=false}, json, jsonschema]
+      | Compound compound -> Compound.show show compound
+      | (Int | UInt64 | Text | Blob | Float | Bool | Datetime | Json_path | One_or_all | Json | Any) as kind ->
+        Format.asprintf "%a" pp_kind kind
+    and show { t; nullability; } =
+      show_kind t ^ (match nullability with Nullable -> "?" | Depends -> "??" | Strict -> "" | Nullable_as _ -> "?@")
 
   let nullability nullability = fun t -> { t; nullability }
   let strict = nullability Strict
@@ -114,8 +170,6 @@ struct
 
   let (=) : t -> t -> bool = equal
 
-  let show { t; nullability; } =
-    show_kind t ^ (match nullability with Nullable -> "?" | Depends -> "??" | Strict -> "" | Nullable_as _ -> "?@")
   let _ = pp
   let pp pf t = Format.pp_print_string pf (show t)
 
@@ -134,8 +188,21 @@ struct
       value >= -.max && value <= max
   | _ -> true
 
+  let nullable_as columns = Nullable_as (List.sort_uniq compare_row_field columns)
+
+  let either_nullable x y =
+    match x, y with
+    | _, Nullable
+    | Nullable, _ -> Nullable
+    | Nullable_as a, Nullable_as b -> nullable_as (a @ b)
+    | (Nullable_as _ as n), (Strict | Depends)
+    | (Strict | Depends), (Nullable_as _ as n) -> n
+    | _, Strict
+    | Strict, _ -> Strict
+    | Depends, Depends -> Depends
+
   (** @return (subtype, supertype) *)
-  let order_kind x y =
+  let rec order_kind x y =
     match x, y with
     | x, y when equal_kind x y -> `Equal
     | StringLiteral a, StringLiteral b ->
@@ -221,10 +288,20 @@ struct
     | (One_or_all, StringLiteral x | StringLiteral x, One_or_all) when is_one_or_all x -> `Order (StringLiteral x, One_or_all)
     | Json, One_or_all | One_or_all, Json -> `Order (One_or_all, Text)
 
-    | _ -> `No
-
-
-  let nullable_as columns = Nullable_as (List.sort_uniq compare_row_field columns)
+    | _ ->
+      let order_component (left, right) =
+        let nullability = either_nullable left.nullability right.nullability in
+        let ordered (sub, super) = Ok ({ t = sub; nullability }, { t = super; nullability }) in
+        match order_kind left.t right.t with
+        | `No -> Error ()
+        | `Equal -> ordered (left.t, left.t)
+        | `Order pair -> ordered pair
+        | `StringLiteralUnion typ -> ordered (typ, typ)
+      in
+      match Option.map (Compound.traverse order_component) (matching_compounds x y) with
+      | Some (Ok ordered) ->
+        `Order (Compound (Compound.map fst ordered), Compound (Compound.map snd ordered))
+      | Some (Error ()) | None -> `No
 
   let nullable_as_fields { nullability; t = _ } =
     match nullability with
@@ -234,37 +311,26 @@ struct
   let row_field_of_kind = function
     | Row_field field -> Some field
     | Int | UInt64 | Text | Blob | Float | Bool | Datetime | Decimal _ | Union _ | StringLiteral _
-    | FloatingLiteral _ | Json_path | One_or_all | Json | Any -> None
-
-  let either_nullable x y =
-    match x, y with
-    | _, Nullable
-    | Nullable, _ -> Nullable
-    | Nullable_as a, Nullable_as b -> nullable_as (a @ b)
-    | (Nullable_as _ as n), (Strict | Depends)
-    | (Strict | Depends), (Nullable_as _ as n) -> n
-    | _, Strict
-    | Strict, _ -> Strict
-    | Depends, Depends -> Depends
-
-  let order_nullability x y =
-    match x,y with
-    | Strict, Nullable -> `Strict_Nullable
-    | Nullable, Strict -> `Nullable_Strict
-    | _ -> `Equal (either_nullable x y)
+    | FloatingLiteral _ | Json_path | One_or_all | Json | Any | Compound _ -> None
 
   let common_nullability = List.fold_left (fun acc t -> either_nullable acc t.nullability) Depends
 
   let common_nullability l = match common_nullability l with Depends -> Strict | n -> n
   let undepend t nullability = if equal_nullability t.nullability Depends then { t with nullability } else t
 
-  let common_type_ order x y =
+  let scoped_nullability scope typ nullability =
+    match scope, compound_of_kind typ.t with
+    | Sql_semantics.Nullable_scope.Scalar_types, Some _ -> Strict
+    | Sql_semantics.Nullable_scope.Any_type, _
+    | Sql_semantics.Nullable_scope.Scalar_types, None -> nullability
+
+  let common_type_ select x y =
     let kind =
       match order_kind x.t y.t with
       | `No -> None
       | `Equal -> Some x.t
-      | `Order pair -> order (`CommonType pair)
-      | `StringLiteralUnion t -> order (`StringLiteralUnion t)
+      | `Order pair -> Some (select pair)
+      | `StringLiteralUnion t -> Some t
     in
     Option.map (fun t -> { t; nullability = either_nullable x.nullability y.nullability }) kind
 
@@ -272,36 +338,108 @@ struct
   | [] -> None
   | t::ts -> List.fold_left (fun acc t -> match acc with None -> None | Some prev -> common_type_ order prev t) (Some t) ts
 
-  let get_subtype = function
-  | `CommonType t -> Some (fst t)
-  | `StringLiteralUnion t -> Some t
+  let subtype = common_type_ fst
+  let supertype = common_type_ snd
 
-  let get_supertype = function
-  | `CommonType t -> Some (snd t)
-  | `StringLiteralUnion t -> Some t
-
-  let subtype = common_type_ get_subtype
-  let supertype = common_type_ get_supertype
-
-  let common_subtype types =
-    match common_type_l_ get_subtype types with
+  let common_bound select types =
+    match common_type_l_ select types with
     | Some { t = FloatingLiteral _; nullability } -> Some { t = Float; nullability }
     | result -> result
 
-  let common_supertype types =
-    match common_type_l_ get_supertype types with
-    | Some { t = FloatingLiteral _; nullability } -> Some { t = Float; nullability }
-    | result -> result
+  let common_subtype types = common_bound fst types
+  let common_supertype types = common_bound snd types
 
   let common_type = subtype
-
-  let has_common_type x y = Option.is_some @@ subtype x y
 
   let uninstantiated_row_field { source_parameter; column } =
     fail "source parameter @%s is not instantiated, column %s has no type" source_parameter column
 
-  type tyvar = Typ of t | Var of int [@@deriving show{with_path=false}, eq, json, jsonschema]
-  let string_of_tyvar = function Typ t -> show t | Var i -> sprintf "'%c" (Char.chr @@ Char.code 'a' + i)
+  (* Signature templates add variables to the ground type language. *)
+  type tyvar =
+    | Typ of t
+    | Var of int
+    | Compound_of of tyvar Compound.t
+    [@@deriving show{with_path=false}, eq, json, jsonschema] [@@compact_variants]
+
+  let rec string_of_tyvar = function
+    | Typ t -> show t
+    | Var i -> sprintf "'%c" (Char.chr @@ Char.code 'a' + i)
+    | Compound_of compound -> Compound.show string_of_tyvar compound
+
+  module Template : sig
+    type substitution
+    type mismatch =
+      | Constructor_mismatch of { template : tyvar; actual : t }
+      | Variable_mismatch of { variable : int; previous : t; actual : t }
+      | Unbound_variable of int
+
+    val empty : substitution
+    val bind_all : substitution -> (tyvar * t) list -> (substitution, mismatch) result
+    val instantiate : substitution -> tyvar -> (t, mismatch) result
+    val refine : substitution -> tyvar -> t -> (t, mismatch) result
+  end = struct
+    type substitution = (int * t) list
+
+    type mismatch =
+      | Constructor_mismatch of { template : tyvar; actual : t }
+      | Variable_mismatch of { variable : int; previous : t; actual : t }
+      | Unbound_variable of int
+
+    let empty = []
+
+    (* An unknown compound contributes unknown variables, but cannot constrain fixed leaves. *)
+    let align template expected = function
+      | None | Some { t = Any; _ } ->
+        Ok (Depends, Compound.map (fun child -> child, None) expected)
+      | Some actual ->
+        let zip = Compound.zip (fun child typ -> child, Some typ) expected in
+        match Stdlib.Option.bind (compound_of_kind actual.t) zip with
+        | Some children -> Ok (actual.nullability, children)
+        | None -> Error (Constructor_mismatch { template; actual })
+
+    let resolve_fixed template expected = function
+      | None -> Ok expected
+      | Some actual ->
+        Stdlib.Option.to_result ~none:(Constructor_mismatch { template; actual })
+          (common_type expected actual)
+
+    let rec bind substitution (template, actual) =
+      match template with
+      | Typ expected -> Result.map (fun _ -> substitution) (resolve_fixed template expected actual)
+      | Var variable ->
+        let actual = Option.default (depends Any) actual in
+        begin match List.assoc_opt variable substitution with
+        | None -> Ok ((variable, actual) :: substitution)
+        | Some previous ->
+          begin match common_type previous actual with
+          | Some common ->
+            Ok ((variable, common) :: List.remove_assoc variable substitution)
+          | None -> Error (Variable_mismatch { variable; previous; actual })
+          end
+        end
+      | Compound_of expected ->
+        Result.bind (align template expected actual) (fun (_, children) ->
+          Compound.fold (fun state child -> Result.bind state (fun subst -> bind subst child))
+            (Ok substitution) children)
+
+    let bind_all substitution arguments =
+      List.fold_left (fun bound (template, actual) ->
+        Result.bind bound (fun substitution -> bind substitution (template, Some actual)))
+        (Ok substitution) arguments
+
+    let rec resolve substitution template actual =
+      match template with
+      | Typ expected -> resolve_fixed template expected actual
+      | Var variable ->
+        Stdlib.Option.to_result ~none:(Unbound_variable variable) (List.assoc_opt variable substitution)
+      | Compound_of expected ->
+        Result.bind (align template expected actual) (fun (nullability, children) ->
+          Result.map (fun refined -> { t = Compound refined; nullability })
+            (Compound.traverse (fun (child, actual) -> resolve substitution child actual) children))
+
+    let instantiate substitution template = resolve substitution template None
+    let refine substitution template actual = resolve substitution template (Some actual)
+  end
 end
 
 module Constraint =
@@ -318,7 +456,11 @@ struct
   type composite = | CompositePrimary of StringSet.t | CompositeUnique of StringSet.t
     [@@deriving show{with_path=false}, ord, eq, json, jsonschema]
 
+  type clickhouse_column = Materialized | Alias | Ephemeral
+    [@@deriving show{with_path=false}, ord, eq, json, jsonschema]
+
   type t = | PrimaryKey | NotNull | Null | Unique | Autoincrement | OnConflict of conflict_algo | WithDefault | Composite of composite
+    | Clickhouse_column of clickhouse_column
     [@@deriving show{with_path=false}, ord, eq, json, jsonschema] [@@compact_variants]
 
   let make_composite_primary cols = Composite (CompositePrimary (StringSet.of_list cols))
@@ -419,7 +561,7 @@ let unique_keys schema =
       match c with
       | Constraint.PrimaryKey | Unique -> Constraint.StringSet.singleton a.name :: acc
       | Composite (CompositePrimary s | CompositeUnique s) -> s :: acc
-      | NotNull | Null | Autoincrement | OnConflict _ | WithDefault -> acc)
+      | NotNull | Null | Autoincrement | OnConflict _ | WithDefault | Clickhouse_column _ -> acc)
       a.extra []
   in
   List.concat_map keys_of schema |> List.sort_uniq Constraint.StringSet.compare
@@ -542,15 +684,24 @@ struct
       let common = List.map fst (common_columns (Using l) t1 t2) in
       common @ Source.sub_by_name t1 common @ Source.sub_by_name t2 common
 
-    let join typ cond a b =
-      let nullable = List.map (fun data ->
-        Source.Attr.{data with attr={data.attr with domain = Type.make_nullable data.attr.domain}}) in
+    let join ~outer_join_padding ~nullable_scope typ cond a b =
+      let padded schema =
+        match outer_join_padding with
+        | Sql_semantics.Outer_join_padding.Type_default -> schema
+        | Sql_semantics.Outer_join_padding.Null ->
+          List.map (fun ({ Source.Attr.attr; _ } as source) ->
+            match Type.scoped_nullability nullable_scope attr.domain Nullable with
+            | Strict -> source
+            | Nullable | Depends | Nullable_as _ ->
+              { source with attr = { attr with domain = Type.make_nullable attr.domain;
+                extra = Constraints.remove Constraint.NotNull attr.extra } }) schema
+      in
       let action = match cond with Default | On _ -> cross | Natural -> natural | Using l -> using l in
       match typ with
       | Inner | Straight -> action a b
-      | Left -> action a (nullable b)
-      | Right -> action (nullable a) b
-      | Full -> action (nullable a) (nullable b)
+      | Left -> action a (padded b)
+      | Right -> action (padded a) b
+      | Full -> action (padded a) (padded b)
 
   end
 
@@ -609,9 +760,9 @@ struct
 
 end
 
-type table_name = { db : string option; tn : string } [@@deriving eq, ord, show, json, jsonschema]
+type table_name = { db : string option; tn : string [@main] }
+  [@@deriving make, eq, ord, show, json, jsonschema]
 let show_table_name { db; tn } = match db with Some db -> sprintf "%s.%s" db tn | None -> tn
-let make_table_name ?db tn = { db; tn }
 type schema = Schema.t [@@deriving show, eq, json, jsonschema]
 type table = table_name * schema [@@deriving show]
 type table_alias = {
@@ -684,7 +835,7 @@ module Source_type = struct
 
 end
 
-type 't param = { id : param_id; typ : 't; } [@@deriving show, make, eq, json, jsonschema]
+type 't param = { id : param_id; typ : 't; } [@@deriving show, make, map, eq, json, jsonschema]
 type option_actions_kind = BoolChoices | SetDefault [@@deriving show, eq, json, jsonschema] [@@compact_variants]
 type params = Type.t param list [@@deriving show]
 type in_or_not_in = [`In | `NotIn] [@@deriving show, eq, json, jsonschema] [@@compact_variants]
@@ -766,10 +917,10 @@ type compound_op = [ cte_supported_compound_op | `Except | `Intersect ] [@@deriv
 type int_or_param = [`Const of int | `Limit of Source_type.t param]
 type limit_t = [ `Limit | `Offset ]
 type col_name = {
-  cname : string; (** column name *)
+  cname : string [@main]; (** column name *)
   tname : table_name option;
-  cpos : Pos.t;
-} [@@deriving show, eq, json, jsonschema]
+  cpos : Pos.t [@deriving.make.default dummy_pos];
+} [@@deriving show, make, eq, json, jsonschema]
 type logical_op = And | Or | Xor [@@deriving eq, show, json, jsonschema] [@@compact_variants]
 type comparison_op = Comp_equal | Comp_num_cmp | Comp_text_cmp | Comp_num_eq | Not_distinct_op | Is_null | Is_not_null [@@deriving eq, show, json, jsonschema] [@@compact_variants]
 type quantifier = [ `Any | `All ] [@@deriving eq, show, json, jsonschema] [@@compact_variants]
@@ -791,19 +942,29 @@ and select = {
   source_pos : Pos.t option;
   columns : column list;
   from : nested option;
+  array_join : array_join list;
+  prewhere : expr option;
   where : expr option;
   group : expr list;
   having : expr option;
 }
+(* LEFT ARRAY JOIN keeps rows whose array is empty, with the element type's default value. *)
+and array_join_kind = Inner_array_join | Left_array_join
+and array_join = { array_join_kind : array_join_kind; array_join_items : array_join_item list; }
+and array_join_item = { joined_array : expr; element_alias : string located option; }
 and cte_item = { cte_name: string located; cols: schema option; stmt: cte_stmt; }
 and cte_stmt = CteInline of select_complete | CteSharedQuery of shared_query_ref_id
 and cte = { cte_items: cte_item list; is_recursive: bool; }
 and select_complete = {
   select : select * (compound_op * select) list;
   order : order;
+  limit_by : limit_by option;
   limit : limit option;
   select_row_locking: select_row_locking_kind located option;
+  settings : Sql_semantics.Clickhouse_setting.t list;
+    [@default []] [@drop_default_if_json_equal]
 }
+and limit_by = { per_group : limit; by : expr list; }
 and select_full = { select_complete: select_complete; cte: cte option; }
 and row_constructor_list = RowExprList of expr list list | RowParam of { id : param_id; types : Source_type.t list; values_start_pos: int; }
 and row_values = {
@@ -821,7 +982,9 @@ and agg_fun = Self (* self means that it returns the same type what aggregated c
     | With_order of {
         with_order_kind: agg_with_order_kind;
         order: order;
-      } [@@compact_variants]
+      }
+    | Typed of Type.tyvar * Type.tyvar list (* aggregate whose result follows a signature, ie: uniq, argMax *)
+    [@@compact_variants]
 and 't func =
   | Agg of agg_fun (* 'a -> 'a | 'a -> t *)
   | Null_handling of null_handling_fn_kind
@@ -834,6 +997,7 @@ and 't func =
   | Range  (* 'a -> 'a -> 'a -> bool *)
   | Like (* text -> text -> bool *)
   | Like_escape (* bool -> text -> bool *)
+  | Element_access (* Array('a) -> int -> 'a | Map('k, 'v) -> 'k -> 'v *)
   | Ret of 't (* _ -> t *) (* TODO eliminate *)
   | F of Type.tyvar * Type.tyvar list
   | Col_assign of { ret_t: Type.tyvar; col_t: Type.tyvar; arg_t: Type.tyvar; }
@@ -873,6 +1037,8 @@ and expr =
   | OptionActions of { choice: expr; pos: (Pos.t * Pos.t); kind: option_actions_kind }
   | Case of case located
   | Of_values of string (** VALUES(col_name) *)
+  | Lambda of lambda (** [x -> e] / [(x, y) -> e], only meaningful as an argument of a higher-order function *)
+and lambda = { lambda_params : string list; lambda_body : expr }
 and column = column_kind located
 and column_kind =
   | All
@@ -881,6 +1047,10 @@ and column_kind =
 [@@deriving show {with_path=false}, eq, json, jsonschema] [@@compact_variants]
 
 type columns = column list [@@deriving show]
+
+let array_join_items joins = List.concat_map (fun join -> join.array_join_items) joins
+
+let array_join_exprs joins = List.map (fun item -> item.joined_array) (array_join_items joins)
 
 let fn ?over fn_name kind parameters = Fun { fn_name; kind; parameters; over; fn_pos = dummy_pos }
 
@@ -907,14 +1077,15 @@ let null_handling_signature nulls arity =
 let agg_same_type = Type.(Var 0, [Var 0])
 
 let multi_args ~fixed_args ~repeating_pattern arity =
-  let rec aux acc len =
-    match compare len arity, repeating_pattern with
-    | 0, _ -> Some (List.concat (List.rev acc))
-    | n, _ when n > 0 -> None
-    | _, [] -> None
-    | _, pattern -> aux (pattern :: acc) (len + List.length pattern)
-  in
-  aux [fixed_args] (List.length fixed_args)
+  let fixed_count = List.length fixed_args in
+  if arity < fixed_count then Error (`Too_few fixed_count)
+  else if arity = fixed_count then Ok fixed_args
+  else
+    let extra = arity - fixed_count in
+    match List.length repeating_pattern with
+    | 0 -> Error (`Fixed_arity fixed_count)
+    | length when extra mod length <> 0 -> Error (`Incomplete_pattern (fixed_count, length))
+    | length -> Ok (List.concat (fixed_args :: List.init (extra / length) (fun _ -> repeating_pattern)))
 
 let signature kind arity =
   let sign =
@@ -923,13 +1094,14 @@ let signature kind arity =
     | Comparison op | Quantified_comparison { op; _ } -> Some (comparison_signature op)
     | Null_handling nulls -> Some (null_handling_signature nulls arity)
     | Agg Self -> Some agg_same_type
+    | Agg (Typed (ret, args)) -> Some (ret, args)
     | Col_assign { ret_t; col_t; arg_t } -> Some (ret_t, [col_t; arg_t])
     | Multi { ret; fixed_args; repeating_pattern } ->
-      Option.map (fun args -> ret, args) (multi_args ~fixed_args ~repeating_pattern arity)
+      Stdlib.Result.to_option (Result.map (fun args -> ret, args) (multi_args ~fixed_args ~repeating_pattern arity))
     | Membership | Range -> Some Type.(Typ (depends Bool), List.make arity (Var 0))
     | Like -> Some Type.(Typ (depends Bool), [Typ (depends Text); Typ (depends Text)])
     | Like_escape -> Some Type.(Typ (depends Bool), [Typ (depends Bool); Typ (depends Text)])
-    | Agg _ | Logical _ | Negation | Ret _ | Arith _ -> None
+    | Agg _ | Logical _ | Negation | Ret _ | Arith _ | Element_access -> None
   in
   match sign with
   | Some (_, args) when not (Int.equal (List.length args) arity) -> None
@@ -938,10 +1110,10 @@ let signature kind arity =
 let source_fun_kind_to_infer = function
   | Ret t -> Ret (Source_type.to_infer_type t)
   | Arith t -> Arith (Source_type.to_infer_type t)
-  | Agg (Self | Count | Avg | With_order _)
+  | Agg (Self | Count | Avg | With_order _ | Typed _)
   | Null_handling _ | Comparison _ | Quantified_comparison _
   | Logical _ | Negation | F _
-  | Membership | Range | Like | Like_escape
+  | Membership | Range | Like | Like_escape | Element_access
   | Col_assign _ | Multi _ as fn -> fn
 
 let expr_to_string = show_expr
@@ -949,12 +1121,13 @@ let expr_to_string = show_expr
 let map_kind_exprs f = function
   | Agg (With_order ({ order; _ } as wo)) ->
     Agg (With_order { wo with order = List.map (fun (e, dir) -> f e, dir) order })
-  | Agg (Self | Count | Avg) | Null_handling _ | Comparison _ | Quantified_comparison _
+  | Agg (Self | Count | Avg | Typed _) | Null_handling _ | Comparison _ | Quantified_comparison _
   | Logical _ | Negation | Ret _ | F _ | Col_assign _ | Multi _
-  | Arith _ | Membership | Range | Like | Like_escape as kind -> kind
+  | Arith _ | Membership | Range | Like | Like_escape | Element_access as kind -> kind
 
 let sub_exprs = function
   | Value _ | Param _ | Inparam _ | Column _ | Of_values _ | SelectExpr _ -> []
+  | Lambda { lambda_body; _ } -> [lambda_body]
   | Choices (_, l) -> List.filter_map (fun c -> c.body) l
   | InChoice (_, _, e) -> [e]
   | OptionActions { choice; _ } -> [choice]
@@ -971,6 +1144,7 @@ let map_sub_exprs f = function
   | Choices (n, l) -> Choices (n, List.map (fun c -> { c with body = Option.map f c.body }) l)
   | InChoice (n, k, e) -> InChoice (n, k, f e)
   | OptionActions ({ choice; _ } as o) -> OptionActions { o with choice = f choice }
+  | Lambda ({ lambda_body; _ } as l) -> Lambda { l with lambda_body = f lambda_body }
   | Fun ({ kind; parameters; _ } as fn) ->
     Fun { fn with kind = map_kind_exprs f kind; parameters = List.map f parameters }
   | InTupleList ({ value = { exprs; _ } as tl; _ } as loc) ->
@@ -1425,6 +1599,7 @@ let pp_func pp f =
   | Agg Count -> fprintf pp "|'a| -> int"
   | Agg (With_order { with_order_kind = Group_concat; _ }) -> fprintf pp "|'a| -> text"
   | Agg (With_order { with_order_kind = Json_arrayagg; _ }) -> fprintf pp "|'a| -> json"
+  | Agg (Typed (ret, args)) -> aux (F (ret, args))
   | Ret ret -> fprintf pp "_ -> %s" (Type.show ret)
   | Arith ret -> fprintf pp "'a -> 'a -> %s" (Type.show ret)
   | Membership -> fprintf pp "'a -> { 'a }+ -> %s" (Type.show_kind Bool)
@@ -1443,6 +1618,7 @@ let pp_func pp f =
       (Type.string_of_tyvar ret)
   | Logical _ -> fprintf pp "'a -> 'a -> %s" (Type.show_kind Bool)
   | Negation -> fprintf pp "'a -> %s" (Type.show_kind Bool)
+  | Element_access -> fprintf pp "Array('a) | Map('k, 'a) -> _ -> 'a"
   | Multi { ret; fixed_args; repeating_pattern } ->
       let fixed_str = match fixed_args with
         | [] -> ""
@@ -1458,12 +1634,11 @@ let string_of_func = Format.asprintf "%a" pp_func
 let is_grouping = function
   | Agg _ -> true
   | Col_assign _ | Ret _ | F _ | Multi _ | Null_handling _  | Comparison _ | Negation | Logical _
-  | Quantified_comparison _ | Arith _ | Membership | Range | Like | Like_escape -> false
+  | Quantified_comparison _ | Arith _ | Membership | Range | Like | Like_escape | Element_access -> false
 
 module Function : sig
 
 val lookup : string -> int -> Source_type.t func
-val lookup_agg : string -> int -> Source_type.t func
 val names : unit -> string list
 
 val add : int -> Source_type.t func -> string -> unit
@@ -1519,10 +1694,6 @@ let lookup name narg =
   | exception _ ->
     eprintfn "W: unknown function %S of %d arguments, treating as untyped" name narg;
     sponge
-
-let lookup_agg name narg = match lookup name narg with
-  | Agg _ as a -> a
-  | _ -> fail "Function %s is not an aggregate function" name
 
 let names () =
   Hashtbl.fold (fun (name, _) typ acc -> match typ with Some _ -> name :: acc | None -> acc) h []

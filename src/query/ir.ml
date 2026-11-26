@@ -23,7 +23,7 @@ type statement = {
 type document = { statements : statement list }
 [@@deriving json, jsonschema]
 
-let statements resolve sql =
+let statements ~semantics resolve sql =
   List.map
     (fun (statement : Statements.t) ->
       let resolution =
@@ -32,19 +32,19 @@ let statements resolve sql =
         | Error (first, rest) -> Invalid { diagnostics = first :: rest }
       in
       { sql = statement.text; props = statement.props; resolution })
-    (Statements.split sql)
+    (Statements.split ~semantics sql)
 
-let parse ?allow_extensions sql =
-  statements
+let parse ?allow_extensions ~semantics sql =
+  statements ~semantics
     (fun statement ->
-      Result.map (fun parsed -> Parsed parsed) (Analysis.parse ?allow_extensions statement))
+      Result.map (fun parsed -> Parsed parsed) (Analysis.parse ?allow_extensions ~semantics statement))
     sql
 
-let analyze ?allow_extensions ~context sql =
-  statements
+let analyze ?allow_extensions ~semantics ~context sql =
+  statements ~semantics
     (fun statement ->
       Result.map
         (fun (parsed, (result : Syntax.result)) ->
           Analyzed { parsed; typed = result.typed; source_parameters = result.source_parameters })
-        (Analysis.analyze ?allow_extensions ~context statement))
+        (Analysis.analyze ?allow_extensions ~semantics ~context statement))
     sql

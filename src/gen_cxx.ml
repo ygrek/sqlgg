@@ -28,7 +28,7 @@ let quote s = "\"" ^ quote s ^ "\""
 
 let quote_comment_inline = String.replace_chars (function '\n' -> "\n// " | c -> String.make 1 c)
 let comment () fmt = Printf.ksprintf (indent_endline $ quote_comment_inline $ (^) "// ") fmt
-let empty_line () = print_newline ()
+let empty_line () = emit "\n"
 let open_curly () = output "{"; inc_indent ()
 let close_curly fmt = dec_indent (); indent "}"; print fmt
 let start_struct name =
@@ -41,8 +41,15 @@ let out_public () = dec_indent(); output "public:"; inc_indent()
 let out_private () = dec_indent(); output "private:"; inc_indent()
 
 module L = struct
-  let as_api_type = Type.type_name
-  let as_lang_type t = "typename Traits::" ^ (as_api_type t)
+  let as_api_type (domain : Type.t) =
+    match domain.t with
+    | Compound _ | Row_field _
+    | Union _ | StringLiteral _ | FloatingLiteral _ | Decimal { precision = Some _; _ } ->
+      raise (Unsupported_type domain)
+    | Int | UInt64 | Text | Blob | Float | Bool | Datetime | Decimal { precision = None; _ }
+    | Json_path | One_or_all | Json | Any -> Type.type_name domain
+
+  let as_lang_type t = "typename Traits::" ^ as_api_type t
 end
 
 module T = Translate(L)
@@ -201,6 +208,6 @@ let generate () name stmts =
   empty_line ();
   output "template <class Traits>";
   start_struct name;
-  let names = List.mapi make_stmt stmts in
+  let names = List.mapi (with_type_error_context ~generator:"C++" make_stmt) stmts in
   make_all name names;
   end_struct name

@@ -46,10 +46,11 @@ let as_lang_type t =
   | StringLiteral _ -> "String"
   | Union _
   | Json
-  | One_or_all 
+  | One_or_all
   | UInt64
-  | Json_path -> assert false
-  | Row_field column -> Type.uninstantiated_row_field column
+  | Json_path
+  | Row_field _
+  | Compound _ -> raise (Unsupported_type t)
 
 let as_api_type = String.capitalize_ascii $ as_lang_type
 
@@ -142,5 +143,5 @@ let generate () name stmts =
     output "db = aDb;";
   );
   empty_line ();
-  List.iteri generate_code stmts;
+  List.iteri (with_type_error_context ~generator:"Java" generate_code) stmts;
   end_class name

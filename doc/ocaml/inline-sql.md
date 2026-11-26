@@ -34,6 +34,15 @@ CREATE TABLE users (
 `(preprocessor_deps schema.sql)` makes dune rebuild the library when the schema
 changes. `-schema %{dep:schema.sql}` does the same in one place.
 
+The PPX accepts the same `-dialect` specification as the CLI. For ClickHouse
+session settings, use for example `-dialect clickhouse,join_use_nulls=1`.
+To use the same semantics in the SQL language server, put that specification
+in the `dialect` field of your project's `sqlgg.json`:
+
+```json title="sqlgg.json"
+{"dialect": "clickhouse,join_use_nulls=1", "schema": ["schema.sql"]}
+```
+
 ## 3. Write the query
 
 ```ocaml title="queries.ml"

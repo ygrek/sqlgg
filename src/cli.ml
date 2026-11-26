@@ -34,7 +34,7 @@ let process_json module_name queries =
     | Some `Static | None -> None
   in
   Query.document_to_json
-    { sqlgg_version; module_name; dialect = !Dialect.selected; params = !Gen.params_mode;
+    { sqlgg_version; module_name; dialect = (!Sqlgg_config.semantics).dialect; params = !Gen.params_mode;
       queries; tables = Tables.snapshot () }
   |> Yojson.Basic.to_channel ~suf:"\n" stdout
 
@@ -50,14 +50,18 @@ let process_stmts lang =
           generator) stmts;
     process name stmts
   in
+  let buffered generator process =
+    without_source_parameters generator (fun name queries ->
+      Gen.emit (Gen.capture (fun () -> process name queries)))
+  in
   match lang with
-  | Cxx -> without_source_parameters "cxx" Cxx.process
+  | Cxx -> buffered "cxx" Cxx.process
   | Caml -> Caml.process
   | Caml_io -> Caml_io.process
   | Xml -> without_source_parameters "xml" Xml_gen.process
   | Json -> process_json
-  | Java -> without_source_parameters "java" Java.process
-  | CSharp -> without_source_parameters "csharp" CSharp.process
+  | Java -> buffered "java" Java.process
+  | CSharp -> buffered "csharp" CSharp.process
 
 type recorded_blocks =
   | Function_list_blocks of
@@ -253,15 +257,15 @@ let print_json_schema schema () =
   print_newline ();
   exit 0
 
-let select_dialect d =
-  Dialect.set_selected d;
+let select_dialect (semantics : Dialect_semantics.t) =
+  Sqlgg_config.configure_dialect semantics;
   Gen.params_mode :=
-    Gen.resolve_params_mode ~dialect:(Some d) !params_selection
+    Gen.resolve_params_mode ~dialect:(Some semantics.dialect) !params_selection
 
-let set_dialect s =
-  match Dialect.of_string s with
-  | Some d -> select_dialect d
-  | None -> failwith (sprintf "Unknown dialect: %s" s)
+let set_dialect specification =
+  match Dialect_semantics.parse specification with
+  | Ok semantics -> select_dialect semantics
+  | Error error -> fatal "%s" (Dialect_semantics.error_message error)
 
 let enum_values to_string values =
   String.concat "|" (List.map to_string values)
@@ -411,20 +415,29 @@ let parse_args () =
   let line_directives_file = ref None in
   let input_files = ref [] in
   let files : (string, [ `Open of Query.t list | `Positional ]) Hashtbl.t = Hashtbl.create 4 in
+  let input_schema = ref `Exportable in
+  let read_input path =
+    let before = Tables.snapshot () in
+    let stmts = read_statements path in
+    (* Changing dialect later does not restore ClickHouse DDL details. *)
+    if Dialect.equal (!Sqlgg_config.semantics).dialect ClickHouse && Tables.snapshot () != before then
+      input_schema := `Lost_clickhouse_ddl;
+    stmts
+  in
   let canonical = function
     | "-" -> "-"
     | f -> (try Unix.realpath f with Unix.Unix_error _ -> fatal "cannot open file : %s" f)
   in
   let open_input f =
     let key = canonical f in
-    if not (Hashtbl.mem files key) then Hashtbl.replace files key (`Open (read_statements f))
+    if not (Hashtbl.mem files key) then Hashtbl.replace files key (`Open (read_input f))
   in
   let work s =
     let key = canonical s in
     let stmts =
       match Hashtbl.find_opt files key with
       | Some (`Open stmts) -> (* was used with -open before so we reuse *) stmts
-      | Some `Positional | None -> read_statements s
+      | Some `Positional | None -> read_input s
     in
     Hashtbl.replace files key `Positional;
     input_files := s :: !input_files;
@@ -436,7 +449,7 @@ let parse_args () =
     [
       "-gen", Arg.String (fun s -> output := parse_output s), "cxx|caml|caml_io|java|xml|json|csharp|sql|none Set output language (default: none)";
       "-name", Arg.String (fun x -> name := x), "<identifier> Set output module name (default: sqlgg)";
-      "-params", Arg.String set_params_mode, "named|unnamed|oracle|postgresql|none Output query parameters substitution (default: auto-detected from dialect, can be overridden)";
+      "-params", Arg.String set_params_mode, "<mode> Output query parameters substitution: named|unnamed|oracle|postgresql|clickhouse|none (default: auto-detected from dialect, can be overridden)";
       "-category", Arg.String set_category, sprintf "{all|none|[-]<category>{,<category>}+} Only generate code for these specific query categories (possible values: %s)" all_categories;
       "-open", Arg.String open_input, "<file> Make definitions (schema, reusable queries) from <file> available without generating code for it (unless the file is also given as an input)";
       "-dynamic-select", Arg.Set Sqlgg_config.dynamic_select,
@@ -480,12 +493,13 @@ let parse_args () =
     { title = "Dialect and checks"; opts =
     [
       "-dialect", Arg.String set_dialect,
-        sprintf "%s Set SQL dialect. Queries can only use its features"
+        sprintf "%s Set SQL dialect. Queries can only use its features. ClickHouse session settings follow the name: clickhouse,join_use_nulls=1,..."
           (enum_values Dialect.to_string Dialect.all);
       "-no-check", Arg.String set_no_check,
         sprintf "{all|<feature>{,<feature>}+} Disable dialect feature checks (possible features: %s)"
           (enum_values Dialect.feature_to_string Dialect.all_of_feature);
-      "-allow-write-notnull-null", Arg.Unit (fun () -> Sqlgg_config.allow_write_notnull_null true), " Accept writing a nullable value into a NOT NULL column, instead of failing (MySQL, TiDB and SQLite only)";
+      "-allow-write-notnull-null", Arg.Unit Sqlgg_config.allow_write_notnull_null,
+        " Accept writing a nullable value into a NOT NULL column, instead of failing (MySQL, TiDB and SQLite only; for ClickHouse use -dialect clickhouse,insert_null_as_default=1)";
     ] };
 
     { title = "Generated header"; opts =
@@ -542,13 +556,14 @@ let parse_args () =
   if !max_id_length > Sqlgg_migrations.Migration_id.max_length then
     fatal "-max-migration-id-length %d is above %d, the width of the migration id column"
       !max_id_length Sqlgg_migrations.Migration_id.max_length;
-  begin match !alter_lock, !Dialect.selected with
-  | Some _, (Dialect.PostgreSQL | Dialect.SQLite | Dialect.TiDB) ->
+  let dialect = (!Sqlgg_config.semantics).dialect in
+  begin match !alter_lock, dialect with
+  | Some _, (Dialect.PostgreSQL | Dialect.SQLite | Dialect.TiDB | Dialect.ClickHouse) ->
     fatal "-alter-lock is only supported for dialect mysql"
   | None, _ | Some _, Dialect.MySQL -> ()
   end;
-  begin match !alter_algorithm, !Dialect.selected with
-  | Some _, (Dialect.PostgreSQL | Dialect.SQLite) ->
+  begin match !alter_algorithm, dialect with
+  | Some _, (Dialect.PostgreSQL | Dialect.SQLite | Dialect.ClickHouse) ->
     fatal "-alter-algorithm is only supported for dialects mysql and tidb"
   | None, _ | Some _, (Dialect.MySQL | Dialect.TiDB) -> ()
   end;
@@ -576,6 +591,7 @@ let parse_args () =
   match !migrate_mode, !diff_mode with
   | true, true -> fatal "-migrate and -diff are mutually exclusive"
   | true, false ->
+    if Dialect.equal dialect ClickHouse then fatal "-migrate is not supported for dialect clickhouse";
     let migration_log =
       match !migrations_file, !migrations_output with
       | None, None -> None
@@ -597,16 +613,14 @@ let parse_args () =
       extends_file = !extends_file;
     }
   | false, true ->
+    if Dialect.equal dialect ClickHouse then fatal "-diff is not supported for dialect clickhouse";
     Diff { delta; base_files = List.rev !base_files; output = !output }
+  | false, false when !output = Some Sql_ddl ->
+    if Dialect.equal dialect ClickHouse || (!base_files = [] && !input_schema = `Lost_clickhouse_ddl) then
+      fatal "-gen sql cannot export a ClickHouse schema faithfully";
+    Materialize_schema { base_files = List.rev !base_files }
   | false, false ->
-    if !output = Some Sql_ddl then
-      Materialize_schema { base_files = List.rev !base_files }
-    else
-      Generate {
-        output = !output;
-        name = !name;
-        inputs = List.rev !inputs;
-      }
+    Generate { output = !output; name = !name; inputs = List.rev !inputs }
 
 let run_migrate
     ~recorded_blocks
@@ -794,6 +808,7 @@ let run_ir () =
   Arg.current := 1;
   Arg.parse
     (Arg.align [
+      "-dialect",     Arg.String set_dialect,                              "<dialect> Parse under this dialect (see the main -dialect option)";
       "-schema",      Arg.String (fun f -> schema := Some f),              "<file> Also check statements against this schema";
       "-plain-sql",   Arg.Set plain_sql,                                   " Reject sqlgg extensions";
       "-json-schema", Arg.Unit (print_json_schema Ir.document_jsonschema), " Print the JSON Schema of the document and exit";
@@ -806,12 +821,13 @@ let run_ir () =
       "Options are:";
     ]);
   let files = match List.rev !files with [] -> [ "-" ] | files -> files in
+  let semantics = !Sqlgg_config.semantics in
   let statements_of_sql =
     match !schema with
-    | None -> Ir.parse ~allow_extensions:(not !plain_sql)
+    | None -> Ir.parse ~allow_extensions:(not !plain_sql) ~semantics
     | Some path ->
-      match Analysis.context_of_schema_sql (read_path path) with
-      | Ok context -> Ir.analyze ~allow_extensions:(not !plain_sql) ~context
+      match Analysis.context_of_schema_sql ~dialect:(Analysis.Unchecked semantics) (read_path path) with
+      | Ok context -> Ir.analyze ~allow_extensions:(not !plain_sql) ~semantics ~context
       | Error (_, first, rest) ->
         bad_input "schema %s: %s" path
           (String.concat "; " (List.map (fun d -> d.Analysis.message) (first :: rest)))
@@ -832,7 +848,7 @@ let run_migrations () =
       { dialect; schema_file; initial_file; baseline;
         migration_log; manual_file; module_name; now; new_tables;
         destination } ->
-    select_dialect
+    select_dialect @@ Dialect_semantics.default
       (match dialect with
        | `MySQL -> Dialect.MySQL
        | `TiDB -> Dialect.TiDB);
@@ -913,3 +929,8 @@ let () =
   | exception Cli_errors_found -> 1
   | exception Cli_fatal msg -> Error.logs msg; 1
   | exception Cli_bad_input msg -> Error.logs msg; 2
+  | exception Gen.Unsupported_query_type { generator; query; domain } ->
+    let location = match query.stmt.src with Some src -> sprintf " at %s:%d" src.file src.line | None -> "" in
+    Error.logs (sprintf "type %s is not supported by the %s generator (in query %S)%s"
+      (Sql.Type.show domain) generator query.name location);
+    1

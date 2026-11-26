@@ -79,8 +79,18 @@ let tuplelist_value_of_param = function
     Some (Node ("value", attrs, []))
   | _ -> None
 
-(* open Gen_caml.L *)
-open Gen_caml.T
+open Gen.Translate (struct
+  let as_lang_type domain =
+    let rec for_display ({ Sql.Type.t; _ } as domain) =
+      let t =
+        match Sql.Type.compound_of_kind t with
+        | Some compound -> Sql.Type.Compound (Sql.Type.Compound.map for_display compound)
+        | None -> Gen.trait_type_kind t
+      in
+      if Sql.Type.is_nullable domain then Sql.Type.nullable t else Sql.Type.strict t
+    in
+    Sql.Type.type_name (for_display domain)
+end)
 
 let params_to_values = List.map value $ all_params_to_values
 let inparams_to_values = List.map (value ~inparam:true) $ all_params_to_values

@@ -9,8 +9,6 @@ open Jsonkit.Primitives
 
 module Config = struct
   let debug = ref false
-  (* If strict mode is not enabled, some dbs allow this. *)
-  let allow_write_notnull_null = ref false
   let dynamic_select = ref false
 end
 
@@ -59,6 +57,7 @@ type env = {
   local_source_parameters: aliased_source_parameter list;
   outer_source_parameters: aliased_source_parameter list;
   relation_binding: Source_parameter.binding;
+  semantics: Dialect_semantics.t;
 }
 
 (* Merge global tables with ctes during resolving sources in SELECT .. FROM sources, JOIN *)
@@ -118,6 +117,16 @@ type res_expr =
   | ResFun of res_fun (** function kind (return type and flavor), arguments *)
   | ResOptionActions of { choice_id: param_id; res_choice: res_expr; pos: (Pos.t * Pos.t); kind: Sql.option_actions_kind }
   | ResCase of res_case located
+  | ResLambda of res_lambda
+  | ResLambdaParam of string (** reference to a parameter of an enclosing lambda; typed from the lambda scope *)
+  [@@deriving show]
+
+and res_lambda =
+  | Unresolved_lambda of { lambda_params : string list; lambda_body : res_expr }
+  | Typed_lambda of {
+      lambda_body : res_expr;
+      lambda_type : Type.t;
+    }
   [@@deriving show]
 
 and res_case = {
@@ -136,10 +145,10 @@ and res_in_tuple_list =
   ResTyped of (Type.t * Meta.t) list | Res of (res_expr * Meta.t) list [@@deriving show]
 
 let merge_params l =
-  List.fold_right
-    (fun (vars, annotations) (all_vars, all_annotations) ->
+  List.fold_left
+    (fun (all_vars, all_annotations) (vars, annotations) ->
       vars @ all_vars, merge_stmt_annotations annotations all_annotations)
-    l ([], no_stmt_annotations)
+    ([], no_stmt_annotations) (List.rev l)
 
 let located_attrs_only msg =
   List.map (function
@@ -148,7 +157,7 @@ let located_attrs_only msg =
 
 let attrs_only msg columns = List.map (fun column -> column.value) (located_attrs_only msg columns)
 
-let empty_env = { query_has_grouping = false;
+let empty_env semantics = { query_has_grouping = false;
   tables = []; schema = [];
   set_tyvar_strict = false;
   ctes = [];
@@ -160,6 +169,7 @@ let empty_env = { query_has_grouping = false;
   local_source_parameters = [];
   outer_source_parameters = [];
   relation_binding = Outside_select;
+  semantics;
 }
 
 let row_field (source : aliased_source_parameter) cname : Type.row_field =
@@ -174,27 +184,16 @@ let schema_of ~env name =
 
 let get_or_failwith = function `Error s -> fail "%s" s | `Ok t -> t
 
-let values_or_all table names =
-  let schema = Tables.get_schema table in
-  match names with
-  | Some names ->
-    let req_missing =
-      List.filter_map
-        (fun { extra; name; _ } ->
-          let open Constraints in
-          if inter (of_list [Autoincrement; WithDefault; NotNull]) extra = of_list [NotNull]
-            && not @@ List.mem name names then Some name
-          else None
-        )
-        schema
-    in
-    begin match req_missing with
-    | [] -> ()
-    | fields ->
-        fail "Fields: (%s) don't have a default value" (String.concat "," fields) end;
-    Schema.project names schema
-  | None -> schema
+let clickhouse_column_role { extra; _ } =
+  Constraints.to_seq extra
+  |> Seq.find_map (function
+    | Constraint.Clickhouse_column role -> Some role
+    | PrimaryKey | NotNull | Null | Unique | Autoincrement | OnConflict _ | WithDefault | Composite _ -> None)
 
+let is_ordinary_column attr = Option.is_none (clickhouse_column_role attr)
+
+let star_columns schema =
+  List.filter (fun { Schema.Source.Attr.attr; _ } -> is_ordinary_column attr) schema
 
 let list_same l =
   match l with
@@ -207,6 +206,7 @@ let rec is_grouping = function
   | None -> failed ~at:p.pos "inconsistent grouping in choice branches"
   | Some v -> v
   end
+| Fun { kind = Agg (Typed _); _ } -> true
 | Fun { kind ; parameters; _ } ->
   (* grouping function of zero or single parameter or function on grouping result *)
   (Sql.is_grouping kind && List.length parameters <= 1) || List.exists is_grouping parameters
@@ -215,17 +215,16 @@ let rec is_grouping = function
 let is_windowing =
   expr_exists (function Sql.Fun { over; _ } -> Option.is_some over | _ -> false)
 
-let exists_grouping columns =
+let exists_column_expr test columns =
   List.exists (function
-    | { value = Expr ({ value; _ }, _); _ } -> is_grouping value
+    | { value = Expr ({ value; _ }, _); _ } -> test value
     | { value = (All | AllOf _); _ } -> false
   ) columns
 
-let exists_windowing columns =
-  List.exists (function
-    | { value = Expr ({ value; _ }, _); _ } -> is_windowing value
-    | { value = (All | AllOf _); _ } -> false
-  ) columns
+let column_assignment ~pos typ expr =
+  Sql.fn "col_assign" (Col_assign { ret_t = Var 0; col_t = Var 0; arg_t = Var 0 })
+    [Value (Sql.make_collated ~collated:typ ()); expr]
+  |> Sql.with_pos pos
 
 (* all columns from tables, without duplicates *)
 (* FIXME check type of duplicates *)
@@ -333,10 +332,10 @@ let make_dynamic_select ~env columns =
         List.fold_left (fun (choices, used, idx) { Schema.Source.Attr.attr = { name; _ }; sources } ->
           let source = match sources with s :: _ -> Some s | [] -> None in
           let col_name = unique_name used name in
-          let expr = Column { collated = { cname = name; tname = source; cpos = dummy_pos }; collation = None } in
+          let expr = Column (make_collated ~collated:(make_col_name ?tname:source name) ()) in
           let choice = { ctor = { value = Some col_name; pos = column_pos }; ctor_pos = dummy_pos; body = Some expr }, column_pos in
           choice :: choices, String_set.add col_name used, idx + 1
-        ) ([], used, idx) schema
+        ) ([], used, idx) (star_columns schema)
       in
       (used, idx, snd column_pos), (List.rev rev_choices, [])
     in
@@ -460,7 +459,11 @@ let matches_at_most_one_row ~env table expr =
       (fun a -> if belongs a then Some a.Schema.Source.Attr.attr else None)
       env.schema
   in
-  let keys = unique_keys table_attrs in
+  let keys =
+    match env.semantics.key_uniqueness with
+    | Sql_semantics.Key_uniqueness.Enforced -> unique_keys table_attrs
+    | Sql_semantics.Key_uniqueness.Not_enforced -> []
+  in
   let independent_of_table e =
     not (Table_refs.may_refer table (Table_refs.of_expr ~env e))
   in
@@ -482,7 +485,7 @@ let matches_at_most_one_row ~env table expr =
        | [] -> SS.empty
        | hd :: tl -> List.fold_left (fun acc b -> SS.inter acc (of_branch b)) (of_branch hd) tl)
     | Fun _ | Value _ | Param _ | Inparam _ | Column _ | Of_values _ | SelectExpr _
-    | InChoice _ | OptionActions _ | InTupleList _ | Case _ -> SS.empty
+    | InChoice _ | OptionActions _ | InTupleList _ | Case _ | Lambda _ -> SS.empty
   in
   let bound = bound_parts expr in
   List.exists (fun k -> SS.subset k bound) keys
@@ -499,14 +502,14 @@ module Table_elimination = struct
 
   let join_id c = fst c.join.pos
 
-  let eliminate ~env ~from ~columns ~where ~group ~having ~order final_schema from_params =
+  let eliminate ~env ~from ~columns ~filters ~group ~having ~order final_schema from_params =
     let unchanged = final_schema, from_params in
     let joins = Option.map_default (fun f -> f.From.joins) [] from in
     let eliminable ({ From.src; kind; cond; pos = _ } as join) =
       let has_params = expr_exists (function
         | Sql.Param _ | Inparam _ | InTupleList _ | Choices _ | InChoice _
         | OptionActions _ | SelectExpr _ -> true
-        | Value _ | Column _ | Of_values _ | Fun _ | Case _ -> false)
+        | Value _ | Column _ | Of_values _ | Fun _ | Case _ | Lambda _ -> false)
       in
       match kind, cond, src.rsrc_physical_table with
       | Schema.Join.Left, Schema.Join.On e, Some table
@@ -530,7 +533,7 @@ module Table_elimination = struct
       |> List.fold_left (fun m c -> Id_map.add (join_id c) c m) Id_map.empty
     in
     if Id_map.is_empty candidates then unchanged else
-    let outside_select_list = option_list where @ group @ option_list having @ List.map fst order in
+    let outside_select_list = filters @ group @ option_list having @ List.map fst order in
     let query_exprs =
       List.filter_map (fun c -> match c.Sql.value with
         | All | AllOf _ -> None
@@ -645,7 +648,7 @@ let propagate_meta ~meta_of =
     | Column col -> meta_of (`Column col.collated), const e
     | SelectExpr (select, _) -> meta_of (`Select select), const e
     | Of_values _ -> opaque, const e
-    | InTupleList _ -> opaque, (fun _ -> map_sub_exprs without_meta e)
+    | Lambda _ | InTupleList _ -> opaque, (fun _ -> map_sub_exprs without_meta e)
     | InChoice (n, k, x) -> unary x (fun x -> Sql.InChoice (n, k, x))
     | OptionActions ({ choice; _ } as o) -> unary choice (fun choice -> Sql.OptionActions { o with choice })
     | Choices (n, l) ->
@@ -670,15 +673,17 @@ let propagate_meta ~meta_of =
       match Sql.signature kind (List.length parameters) with
       | None -> opaque, const (Fun { fn with kind; parameters = List.map without_meta parameters })
       | Some (ret, sig_args) ->
-        let is_var v = function Type.Var w -> Int.equal v w | Type.Typ _ -> false in
+        (* meta flows only between positions that are the same bare type variable;
+           a variable under a container is a different domain (array vs element) *)
+        let is_var v = function Type.Var w -> Int.equal v w | Type.Typ _ | Compound_of _ -> false in
         let paired = List.combine sig_args (List.map aux parameters) in
         let sharing v = List.filter_map (fun (a, x) -> if is_var v a then Some x else None) paired in
-        let same_domain = match ret with Type.Var v -> sharing v | Type.Typ _ -> [] in
+        let same_domain = match ret with Type.Var v -> sharing v | Type.Typ _ | Compound_of _ -> [] in
         let push_arg ctx (a, x) =
           push_to (match a with
             | Type.Var v when is_var v ret -> ctx
             | Type.Var v -> seal (sharing v)
-            | Type.Typ _ -> Meta.empty ()) x
+            | Type.Typ _ | Compound_of _ -> Meta.empty ()) x
         in
         node same_domain (fun ctx -> Fun { fn with kind; parameters = List.map (push_arg ctx) paired })
   and unary x rebuild =
@@ -690,6 +695,9 @@ let propagate_meta ~meta_of =
 
 let push_meta ~meta_of ctx e = snd (propagate_meta ~meta_of e) ctx
 
+let limit_parameters params =
+  List.map (fun p -> Single (map_param Source_type.to_infer_type p, Meta.empty ())) params
+
 (** resolve each name reference (Column, Inserted, etc) into ResValue or ResFun of corresponding type *)
 let rec resolve_columns env expr =
   if !Config.debug then
@@ -699,9 +707,12 @@ let rec resolve_columns env expr =
     Tables.print stderr (List.map source_table_columns env.tables);
   end;
   let expr = push_meta ~meta_of:(meta_of ~env) (Meta.empty ()) expr in
-  let rec each e =
+  (* [scope] holds the parameters of the enclosing lambdas *)
+  let rec within scope e =
+    let each = within scope in
     match e with
     | Value x -> ResValue x.collated
+    | Column { collated = { cname; tname = None; _ }; _ } when List.mem cname scope -> ResLambdaParam cname
     | Column col ->
       let resolved = resolve_column ~env col.collated in
       let attr = (Attr_refinement.refine_nullability env.attr_refinement resolved).attr in
@@ -719,7 +730,7 @@ let rec resolve_columns env expr =
         fail "BoolChoices expected a parameter, but isn't presented. Use regular Choices for this kind of logic"
       in
       ResOptionActions { res_choice = each choice; choice_id; pos; kind }
-    | Param (x, m) -> ResParam (make_param ~id:x.id ~typ:(Source_type.to_infer_type x.typ), m)
+    | Param (x, m) -> ResParam (map_param Source_type.to_infer_type x, m)
     | InTupleList ({ value = { exprs; param_id; kind_in_tuple_list; }; pos } ) ->
       let res_exprs = List.map (fun expr ->
         let res_expr = each expr in
@@ -736,7 +747,9 @@ let rec resolve_columns env expr =
         | ResChoices _
         | ResInTupleList _
         | ResOptionActions _
-        | ResInChoice _ -> fail "unsupported expression %s kind for WHERE e IN @tuplelist" (show_res_expr res_expr)
+        | ResInChoice _
+        | ResLambda _
+        | ResLambdaParam _ -> fail "unsupported expression %s kind for WHERE e IN @tuplelist" (show_res_expr res_expr)
       ) exprs in
       let res_exprs = List.map2 (fun e re ->
         match e with
@@ -744,7 +757,7 @@ let rec resolve_columns env expr =
         | _ -> re, Meta.empty ()
       ) exprs res_exprs in
       ResInTupleList {param_id; res_in_tuple_list = Res res_exprs; kind = kind_in_tuple_list; pos }
-    | Inparam (x, m) -> ResInparam (make_param ~id:x.id ~typ:(Source_type.to_infer_type x.typ), m)
+    | Inparam (x, m) -> ResInparam (map_param Source_type.to_infer_type x, m)
     | InChoice (n, k, x) -> ResInChoice (n, k, each x)
     | Choices (n, l) -> ResChoices (n, List.map (fun c -> { c with body = Option.map each c.body }) l)
     | Fun { kind; parameters; over; fn_pos; _ } ->
@@ -754,6 +767,11 @@ let rec resolve_columns env expr =
       let branches = List.map (fun { Sql.when_; then_ } -> { when_ = each when_; then_ = each then_ }) branches in
       let else_ = Option.map each else_ in
       ResCase { value = { case; branches; else_; result_type = None }; pos }
+    | Lambda { lambda_params; lambda_body } ->
+      ResLambda (Unresolved_lambda {
+        lambda_params;
+        lambda_body = within (lambda_params @ scope) lambda_body;
+      })
     | Of_values col -> begin match Hashtbl.find_opt env.insert_resolved_types col with
       | Some t -> ResValue t
       | None -> fail "VALUES(col) as an expression is only acceptable in ON DUPLICATE KEY UPDATE context"
@@ -783,7 +801,7 @@ let rec resolve_columns env expr =
             | OptionActions { choice; _ } -> with_count choice
             | Fun { over = Some _; _ }
             | Value _| Param _| Inparam _ | InChoice _
-            | Column _| InTupleList _ | Of_values _ -> None
+            | Column _| InTupleList _ | Of_values _ | Lambda _ -> None
         in
         let default_null = Type.make_nullable domain in
         (* The only way to have a result in a subquery is to use the COUNT function wihout the HAVING expression.
@@ -795,10 +813,16 @@ let rec resolve_columns env expr =
         | _ -> raise (Schema.Error (schema', "nested sub-select used as an expression returns more than one column"))
         in
         ResSelect (typ, p, annotations)
-      | _, `AsValue -> raise (Schema.Error (schema', "only one column allowed for SELECT operator in this expression"))
+      | _, `AsValue ->
+        begin match env.semantics.dialect with
+        | MySQL | PostgreSQL | SQLite | TiDB ->
+          raise (Schema.Error (schema', "only one column allowed for SELECT operator in this expression"))
+        | ClickHouse ->
+          ResSelect (Type.strict (Compound (Tuple (List.map (fun (attr : attr) -> attr.domain) schema'))), p, annotations)
+        end
       | _, `Exists -> ResSelect (Type.depends Any, p, annotations)
   in
-  each expr
+  within [] expr
 
 (** assign types to parameters where possible *)
 and assign_types env expr =
@@ -806,15 +830,39 @@ and assign_types env expr =
   let option_split = function None -> None, None | Some (x,y) -> Some x, Some y in
   let unified = Source_parameter.unified env.relation_binding in
   let common order join types = join (List.map (unified order types) types) in
-  let assign_params inferred x =
-    match x with
-    | ResParam ({ id; typ; }, m) when Type.is_any typ -> ResParam (make_param ~id ~typ:inferred, m)
-    | ResInparam ({ id; typ; }, m) when Type.is_any typ -> ResInparam (make_param ~id ~typ:inferred, m)
-    | x -> x
+  let rec assign_params inferred x =
+    match x, inferred.Type.t with
+    | ResParam ({ id; typ; }, m), _ when Type.is_any typ -> ResParam (make_param ~id ~typ:inferred, m)
+    | ResInparam ({ id; typ; }, m), _ when Type.is_any typ -> ResInparam (make_param ~id ~typ:inferred, m)
+    (* A known result can constrain the variables shared with the arguments, including
+       the elements in a constructor such as [@x] or tuple(@x, @y). *)
+    | ResFun ({ kind = F ((Compound_of (Array _ | Map _ | Tuple _) as result), arguments); parameters; _ } as f),
+      Compound (Array _ | Map _ | Tuple _) ->
+      begin match Type.Template.bind_all Type.Template.empty [result, inferred] with
+      | Error _ -> x
+      | Ok substitution ->
+        let parameters = List.map2 (fun template parameter ->
+          match Type.Template.instantiate substitution template with
+          | Ok expected -> assign_params expected parameter
+          | Error _ -> parameter
+        ) arguments parameters in
+        ResFun { f with parameters }
+      end
+    | x, _ -> x
   in
-  let rec typeof_ (e:res_expr) = (* FIXME simplify *)
+  (* [scope] holds the parameters of the enclosing lambdas with their types *)
+  let rec typeof_ scope (e:res_expr) = (* FIXME simplify *)
+    let typeof e = typeof scope e in
     match e with
     | ResValue t -> e, `Ok t
+    | ResLambdaParam name ->
+      begin match List.assoc_opt name scope with
+      | Some t -> e, `Ok t
+      | None -> fail "lambda parameter %s used outside of its lambda" name
+      end
+    | ResLambda (Unresolved_lambda _) ->
+      fail "a lambda can only be an argument of a higher-order function"
+    | ResLambda (Typed_lambda { lambda_type; _ }) -> e, `Ok lambda_type
     | ResParam (p, _) -> e, `Ok p.typ
     | ResInparam (p, _) -> e, `Ok p.typ
     | ResSelect (t, _, _) -> e, `Ok t
@@ -870,7 +918,8 @@ and assign_types env expr =
             let values = Type.Enum_kind.Ctors.of_list @@ List.filter_map (function ResValue { t = StringLiteral v; _ } -> Some v | _ -> None) whens_e in
             Type.Enum_kind.Ctors.compare values ctors = 0
           | Int | UInt64 | Text | Blob | Float | Datetime | FloatingLiteral _
-          | Decimal _ | Any | One_or_all | Json | StringLiteral _ | Json_path | Bool | Row_field _ -> false in
+          | Decimal _ | Any | One_or_all | Json | StringLiteral _ | Json_path | Bool | Row_field _
+          | Compound _ -> false in
         let exhaust_checked = if is_exhausted then types else List.map Type.make_nullable types in
         match common Upper_bound Type.common_supertype @@ Option.map_default (fun else_t -> types @ [get_or_failwith else_t]) exhaust_checked else_t with
         | None -> fail "no common supertype for all case then branches"
@@ -887,17 +936,21 @@ and assign_types env expr =
       }, `Ok thens_t
     | ResFun { kind; parameters; over; fn_pos; ret = _ }  ->
         let open Type in
-        let (params,types) = parameters |> List.map typeof |> List.split in
-        let types = List.map get_or_failwith types in
-        let show_func () =
-          sprintf "%s applied to (%s)"
-            (string_of_func kind)
-            (String.concat ", " @@ List.map show types)
+        let template_or_fail context = function
+          | Ok value -> value
+          | Error (Template.Constructor_mismatch { template; actual }) ->
+            fail "types %s and %s do not match in %s"
+              (string_of_tyvar template) (show actual) (context ())
+          | Error (Template.Variable_mismatch { variable; previous; actual }) ->
+            fail "types %s and %s for %s do not match in %s"
+              (show previous) (show actual) (string_of_tyvar (Var variable)) (context ())
+          | Error (Template.Unbound_variable variable) ->
+            fail "type variable %s is not bound in %s"
+              (string_of_tyvar (Var variable)) (context ())
         in
-        if !Config.debug then eprintfn "func %s" (show_func ());
-        let convert_args ret args =
-          let typevar = Hashtbl.create 10 in
-          let arguments = List.combine args types in
+        (* A column of a source parameter has no kind yet: the types it meets in a signature are read as that column,
+           and the meeting is left as a demand on the candidates of the source parameter. *)
+        let as_source_columns ret arguments =
           let as_column = Hashtbl.create 10 in
           List.iter (fun (arg, _) ->
             match arg with
@@ -905,48 +958,108 @@ and assign_types env expr =
               let order : Source_parameter.order = if equal_tyvar ret arg then Lower_bound else Comparable in
               let group = List.filter_map (fun (other, typ) -> if equal_tyvar other arg then Some typ else None) arguments in
               Hashtbl.add as_column i (unified order group)
-            | Var _ | Typ _ -> ())
+            | Var _ | Typ _ | Compound_of _ -> ())
             arguments;
-
-          let resolved_args = List.map (fun (arg, typ) ->
+          fun (arg, typ) ->
             match arg with
             | Typ arg_ty ->
-                let same = unified Comparable [arg_ty; typ] in
-                begin match common_type (same arg_ty) (same typ) with
-                | Some typ -> Typ typ
-                | None -> fail "types %s and %s do not match in %s" (show arg_ty) (show typ) (show_func ())
-                end
-            | Var i ->
-                let same = Hashtbl.find as_column i in
-                let var = Hashtbl.find_default typevar i typ in
-                begin match common_type (same var) (same typ) with
-                | Some t ->
-                    if !Config.debug then Type.(eprintfn "common_type %s %s = %s" (show var) (show typ) (show t));
-                    Hashtbl.replace typevar i t;
-                    arg
-                | None ->
-                    fail "types %s and %s for %s do not match in %s"
-                      (show var) (show typ) (string_of_tyvar arg) (show_func ())
-                end
-          ) arguments in
-
-          if !Config.debug then
-            Hashtbl.iter (fun i typ -> eprintfn "%s : %s" (string_of_tyvar (Var i)) (show typ)) typevar;
-
-          let resolve_arg = function
-            | Typ t -> t
-            | Var i -> Hashtbl.find typevar i
-          in
-          List.map resolve_arg resolved_args, resolve_arg ret in
+              let same = unified Comparable [arg_ty; typ] in
+              Typ (same arg_ty), same typ
+            | Var i -> arg, (Hashtbl.find as_column i) typ
+            | Compound_of _ -> arg, typ
+        in
+        let bind_arguments context ret arguments =
+          let arguments = List.map (as_source_columns ret arguments) arguments in
+          arguments, Template.bind_all Template.empty arguments |> template_or_fail context
+        in
+        let params, types =
+          match kind with
+          | F (ret, templates) when Int.equal (List.length templates) (List.length parameters) ->
+            let context () = string_of_func kind in
+            let arguments =
+              List.map2 (fun template parameter ->
+                match parameter with
+                | ResLambda (Unresolved_lambda { lambda_params; lambda_body }) ->
+                  `Lambda (template, lambda_params, lambda_body)
+                | ResLambda (Typed_lambda _) | ResLambdaParam _ | ResValue _ | ResParam _ | ResInparam _
+                | ResSelect _ | ResInTupleList _ | ResChoices _ | ResInChoice _ | ResFun _
+                | ResOptionActions _ | ResCase _ ->
+                  let typed, result = typeof parameter in
+                  `Typed (template, typed, get_or_failwith result)
+              ) templates parameters
+            in
+            let bound_by_arguments = lazy (
+              List.filter_map (function
+                | `Typed (template, _, typ) -> Some (template, typ)
+                | `Lambda _ -> None
+              ) arguments
+              |> bind_arguments context ret
+              |> snd)
+            in
+            let _, typed =
+              List.fold_left_map (fun substitution -> function
+                | `Typed (_, typed, typ) -> substitution, (typed, typ)
+                | `Lambda (Compound_of (Fun (argument_templates, result_template)), lambda_params, lambda_body)
+                  when Int.equal (List.length argument_templates) (List.length lambda_params) ->
+                  let substitution = Lazy.force substitution in
+                  let argument_types =
+                    List.map (fun template ->
+                      Template.instantiate substitution template
+                      |> template_or_fail context
+                    ) argument_templates
+                  in
+                  let body, body_result =
+                    typeof_ ((List.combine lambda_params argument_types) @ scope) lambda_body
+                  in
+                  let body_type = get_or_failwith body_result in
+                  let lambda_type = strict (Compound (Fun (argument_types, body_type))) in
+                  Lazy.from_val (
+                    Template.bind_all substitution [(result_template, body_type)]
+                    |> template_or_fail context),
+                  (ResLambda (Typed_lambda { lambda_body = body; lambda_type }), lambda_type)
+                | `Lambda (Compound_of (Fun _), _, _) ->
+                  fail "lambda has the wrong number of parameters in %s" (string_of_func kind)
+                | `Lambda ((Typ _ | Var _ | Compound_of (Array _ | Map _ | Tuple _)), _, _) ->
+                  fail "a lambda was passed to a non-function argument in %s" (string_of_func kind)
+              ) bound_by_arguments arguments
+            in
+            List.split typed
+          | F _ | Multi _ | Agg _ | Ret _ | Null_handling _ | Comparison _
+          | Negation | Logical _ | Quantified_comparison _ | Arith _ | Membership
+          | Range | Like | Like_escape | Element_access | Col_assign _ ->
+            let params, results = parameters |> List.map typeof |> List.split in
+            params, List.map get_or_failwith results
+        in
+        let show_func () =
+          sprintf "%s applied to (%s)"
+            (string_of_func kind)
+            (String.concat ", " @@ List.map show types)
+        in
+        if !Config.debug then eprintfn "func %s" (show_func ());
+        let convert (ret, args) =
+          let arguments, substitution = bind_arguments show_func ret (List.combine args types) in
+          List.map (fun (template, typ) ->
+            Template.refine substitution template typ
+            |> template_or_fail show_func
+          ) arguments,
+          Template.instantiate substitution ret
+          |> template_or_fail show_func
+        in
 
         (* With GROUP BY, the query returns no rows if no groups exist. With OVER clause, the query returns no rows if the outer query filter eliminates all rows.
            In both cases, if we're in a context that expects a value (like a subquery), the result should be nullable. *)
         let aggregates_a_row =
           env.query_has_grouping || Option.map_default (fun o -> o.frame_has_a_row) false over in
         let consider_agg_nullability typ =
-          match typ.nullability with
-          | (Strict | Nullable_as _) when aggregates_a_row -> typ
-          | Strict | Nullable_as _ | Nullable | Depends -> make_nullable typ
+          match env.semantics.empty_aggregate, typ.nullability with
+          | Sql_semantics.Empty_aggregate.Type_default, (Strict | Nullable_as _ | Nullable | Depends) -> typ
+          | Sql_semantics.Empty_aggregate.Null, (Strict | Nullable_as _) when aggregates_a_row -> typ
+          | Sql_semantics.Empty_aggregate.Null, (Strict | Nullable_as _ | Nullable | Depends) ->
+            { typ with nullability = Type.scoped_nullability env.semantics.nullable_scope typ Nullable }
+        in
+
+        let mirror_nullability ret args =
+          undepend ret (Type.scoped_nullability env.semantics.nullable_scope ret (common_nullability args))
         in
 
         let first_strict ret args =
@@ -958,26 +1071,30 @@ and assign_types env expr =
           ret , args
         in
 
-        let convert (ret, args) = convert_args ret args in
         let rec infer_fn func types = match func, types with
         | Multi { ret; fixed_args; repeating_pattern }, t ->
-          let fixed_count = List.length fixed_args in
-          let pattern_length = List.length repeating_pattern in
           let total_args = List.length types in
           begin match Sql.multi_args ~fixed_args ~repeating_pattern total_args with
-          | Some args -> infer_fn (F (ret, args)) t
-          | None when total_args < fixed_count ->
+          | Ok args -> infer_fn (F (ret, args)) t
+          | Error (`Too_few fixed_count) ->
             fail "function %s requires at least %d arguments, got %d"
               (show_func ()) fixed_count total_args
-          | None when Int.equal pattern_length 0 ->
+          | Error (`Fixed_arity fixed_count) ->
             fail "function %s requires exactly %d arguments, got %d"
               (show_func ()) fixed_count total_args
-          | None ->
+          | Error (`Incomplete_pattern (fixed_count, pattern_length)) ->
             fail "function %s requires %d fixed args + multiples of %d args, got %d"
               (show_func ()) fixed_count pattern_length total_args
           end
         | Agg Count, ([] (* asterisk *) | [_]) -> strict Int, types
-        | Agg Avg, [_] -> consider_agg_nullability @@ nullable Float, types
+        | Agg Avg, [argument] ->
+          let ret =
+            match env.semantics.empty_aggregate with
+            | Sql_semantics.Empty_aggregate.Null -> nullable Float
+            | Sql_semantics.Empty_aggregate.Type_default ->
+              undepend (depends Float) (common_nullability [argument])
+          in
+          consider_agg_nullability ret, types
         | Agg Self, [_] -> let args, ret = convert Sql.agg_same_type in consider_agg_nullability ret, args
         | Agg (With_order { with_order_kind = Group_concat; _ }), ((_ :: _) as params) ->
           let ret = depends Text in
@@ -987,6 +1104,9 @@ and assign_types env expr =
           let ret = depends Json in
           let nullability = common_nullability [ret; t1] in
           consider_agg_nullability @@ (undepend ret nullability), types
+        | Agg (Typed (ret, args)), _ when Int.equal (List.length args) (List.length types) ->
+          let args, ret = convert (ret, args) in
+          consider_agg_nullability (mirror_nullability ret args), args
         | Agg _, _ -> fail "cannot use this grouping function with %d parameters" (List.length types)
         | F (_, args), _ when List.length args <> List.length types -> fail "wrong number of arguments : %s" (show_func ())
         | Null_handling nulls, _ ->
@@ -997,8 +1117,43 @@ and assign_types env expr =
           end
         | F (ret, args), _ ->
           let args, ret = convert (ret, args) in
-          undepend ret (common_nullability args), args
+          mirror_nullability ret args, args
         | Arith t, _ -> infer_fn (Ret t) types
+        | Element_access, [container; index] ->
+          let cannot_index () =
+            failed ~at:fn_pos "cannot index %s with %s" (show container) (show index)
+          in
+          let lookup key element =
+            let index = { key with nullability = either_nullable key.nullability index.nullability } in
+            let nullability = common_nullability [container; element; index] in
+            { element with nullability = scoped_nullability env.semantics.nullable_scope element nullability },
+            [container; index]
+          in
+          begin match container.t with
+          | Compound (Array element) ->
+            begin match index.t with
+            | Int | UInt64 | Bool | Any -> lookup (strict Int) element
+            | Text | Blob | Float | Datetime | Decimal _ | Union _ | StringLiteral _ | FloatingLiteral _
+            | Json_path | One_or_all | Json | Row_field _ | Compound _ ->
+              cannot_index ()
+            end
+          | Compound (Map (key, value)) ->
+            begin match key.t, index.t with
+            | Any, _
+            | (Int | UInt64 | Bool | Datetime | Union _), (Int | UInt64 | Bool | Datetime | Union _ | Any)
+            | (Text | StringLiteral _), (Text | StringLiteral _ | Any)
+            | Blob, (Blob | Any) ->
+              lookup key value
+            | (Int | UInt64 | Bool | Datetime | Union _ | Text | StringLiteral _ | Blob | Float | Decimal _
+              | FloatingLiteral _ | Json_path | One_or_all | Json | Row_field _ | Compound _), _ ->
+              cannot_index ()
+            end
+          | Any -> container, types
+          | Int | UInt64 | Text | Blob | Float | Bool | Datetime | Decimal _ | Union _ | StringLiteral _
+          | FloatingLiteral _ | Json_path | One_or_all | Json | Row_field _ | Compound (Tuple _ | Fun _) ->
+            fail "cannot index a value of type %s" (Type.show container)
+          end
+        | Element_access, _ -> fail "element access takes a container and one index"
         | (Membership | Range | Like | Like_escape) as func, _ ->
           begin match Sql.signature func (List.length types) with
           | Some (ret, args) -> infer_fn (F (ret, args)) types
@@ -1017,15 +1172,30 @@ and assign_types env expr =
           let args, ret = convert (Sql.comparison_signature op) in
           begin match op with
           | Not_distinct_op | Is_null | Is_not_null -> ret, args
-          (* In this expression, where set_tyvar_strict is set (currently only for WHERE) we treat the parameters as non-null by default. *)
-          | Comp_equal | Comp_num_cmp | Comp_text_cmp | Comp_num_eq when set_tyvar_strict ->
-            ret, List.map2 (fun param_expr inferred_type ->
-              match param_expr with
-              | ResParam _ -> make_strict inferred_type
-              | _ -> inferred_type
-            ) parameters args
           | Comp_equal | Comp_num_cmp | Comp_text_cmp | Comp_num_eq ->
-            undepend ret (common_nullability args), args
+            (* Tuple comparison can return NULL due to a field; unlike tuple fields,
+               nullable array elements have a defined ordering and equality. *)
+            let rec comparison_nullability initial types =
+              List.fold_left (fun nullability typ ->
+                either_nullable nullability
+                  (match typ.t with
+                   | Compound (Tuple elements) -> comparison_nullability typ.nullability elements
+                   | Compound (Array _ | Map _ | Fun _) | Int | UInt64 | Text | Blob | Float | Bool | Datetime | Decimal _
+                   | Union _ | StringLiteral _ | FloatingLiteral _ | Json_path | One_or_all | Json | Any | Row_field _ ->
+                     typ.nullability))
+                initial types
+            in
+            (* WHERE types a top-level parameter as non-null by default; that does
+               not make the other operand or a tuple field non-null. *)
+            let args = if set_tyvar_strict then
+                List.map2 (fun param_expr inferred_type ->
+                  match param_expr with
+                  | ResParam _ -> make_strict inferred_type
+                  | _ -> inferred_type
+                ) parameters args
+              else args
+            in
+            undepend ret (comparison_nullability Strict args), args
           end
         | Negation, [_] ->
           infer_fn (fixed Bool [Bool]) types
@@ -1035,14 +1205,28 @@ and assign_types env expr =
         | Logical _, _ -> fail "logical operators require two arguments"
         | Col_assign { ret_t; col_t; arg_t }, [a; b] ->
           let args, ret = convert (ret_t, [col_t; arg_t]) in
+          let check_nullability target value =
+            if is_strict target && is_nullable value then
+              fail "Cannot assign nullable value to a non-nullable column %s" (show_func ())
+          in
+          let rec check_nested target value =
+            match matching_compounds target.t value.t with
+            | Some ((Array _ | Map _ | Tuple _) as fields) ->
+              Compound.iter (fun (target, value) ->
+                check_nullability target value;
+                check_nested target value) fields
+            | Some (Fun _) | None -> ()
+          in
+          check_nested a b;
           let t =
-            if !Config.allow_write_notnull_null && Dialect.Semantic.is_non_strict_mode_is_exists() then
+            match env.semantics.nonnullable_write with
+            | Sql_semantics.Nonnullable_write.Replace_with_default ->
             undepend ret (common_nullability args)
-            else
-            let nullability = match order_nullability a.nullability b.nullability with
-              | `Equal n -> n
-              | `Nullable_Strict -> b.nullability
-              | `Strict_Nullable -> fail "Cannot assign nullable value to a non-nullable column %s" (show_func ())
+            | Sql_semantics.Nonnullable_write.Reject ->
+            check_nullability a b;
+            let nullability = match a.nullability, b.nullability with
+              | Nullable, Strict -> Strict
+              | target, value -> either_nullable target value
             in
             { ret with nullability }
           in
@@ -1051,12 +1235,12 @@ and assign_types env expr =
         in
         let (ret,inferred_params) = infer_fn kind types in
         ResFun { kind; parameters = (List.map2 assign_params inferred_params params); over; fn_pos; ret = Some ret }, `Ok ret
-  and typeof expr =
-    let r = typeof_ expr in
+  and typeof scope expr =
+    let r = typeof_ scope expr in
     if !Config.debug then eprintfn "%s is typeof %s" (Type.show @@ get_or_failwith @@ snd r) (show_res_expr @@ fst r);
     r
   in
-  typeof expr
+  typeof [] expr
 
 and resolve_types env expr =
   let expr = expr |> resolve_columns env in
@@ -1074,61 +1258,55 @@ and meta_of ~env = function
   | `Column col ->
     Stdlib.Option.bind (resolve_column_opt ~env col)
       (fun a -> Meta.declared (Attr_refinement.apply env.attr_refinement a).attr.meta)
-  | `Select { select_complete = { select = ({columns = [{ value = Expr ({ value; _ }, _); _ }]; from; _}, _); _ }; cte } ->
-    let ctes = match cte with Some cte -> let (ctes, _, _) = eval_cte ~relation_binding:env.relation_binding cte in ctes | None -> [] in
+  | `Select { select_complete = { select = ({columns = [{ value = Expr ({ value; _ }, _); _ }]; from; _}, _); settings; _ }; cte } ->
+    let env = { env with semantics = Dialect_semantics.apply_clickhouse_settings env.semantics settings } in
+    let ctes = match cte with Some cte -> let (ctes, _, _) = eval_cte env cte in ctes | None -> [] in
     let env, _, _, _ = eval_nested { env with ctes = ctes @ env.ctes; scope = Subquery } from in
     Some (carried_meta ~env value)
   | `Select _ -> Some (Meta.empty ())
 
 and carried_meta ~env e = Meta.of_option (fst (propagate_meta ~meta_of:(meta_of ~env) e))
 
-and resolve_column_assignments ~env l =
+and resolve_column_assignments ~env =
   let open Schema.Source in
   let open Attr in
   let all = all_columns (List.map (fun source ->
     let name, columns = source_table_columns source in
     Schema.Source.of_schema ~sources:[name] columns) env.tables) in
   let env = { env with schema = all } in
-  l |> List.map begin fun (col,expr) ->
-    let resolved = resolve_column ~env col in
-    (* non nullifiable: once a column value is set to non-NULL, it can never be updated back to NULL *)
-    let resolved =
-      if env.is_update && Meta.get_is_non_nullifiable resolved.attr.meta then
-        Attr.map_attr (fun a ->
-          { a with domain = Type.make_strict a.domain; extra = Constraints.add NotNull a.extra }) resolved
-      else resolved in
-    (* autoincrement is special - nullable on insert, strict otherwise *)
-    let typ = Sql.make_collated ~collated:(
-      if Constraints.mem Autoincrement resolved.attr.extra
-      then Type.nullable resolved.attr.domain.t else resolved.attr.domain) () in
-    if !Config.debug then eprintfn "column assignment %s type %s" col.cname (Type.show typ.collated);
+  List.map (fun (col,expr) ->
+    let { attr; _ } = resolve_column ~env col in
+    let typ =
+      if Constraints.mem Autoincrement attr.extra then Type.make_nullable attr.domain
+      else if env.is_update && Meta.get_is_non_nullifiable attr.meta then Type.make_strict attr.domain
+      else attr.domain
+    in
+    if !Config.debug then eprintfn "column assignment %s type %s" col.cname (Type.show typ);
     (* add equality on param and column type *)
     let with_default e =
-      if not @@ Constraints.mem WithDefault resolved.attr.extra
-      then fail "Column %s doesn't have default value" col.cname
-      else e
+      if Constraints.(mem WithDefault attr.extra || mem (Clickhouse_column Ephemeral) attr.extra)
+      then e else fail "Column %s doesn't have default value" col.cname
     in
     let assign e =
-      let e = push_meta ~meta_of:(meta_of ~env) resolved.attr.meta e in
-      Fun { fn_name = "col_assign"; kind = Col_assign { ret_t = Var 0; col_t = Var 0; arg_t = Var 0 };
-            parameters = [Value typ; e]; over = None; fn_pos = Sql.dummy_pos }
+      let e = push_meta ~meta_of:(meta_of ~env) attr.meta e in
+      column_assignment ~pos:Sql.dummy_pos typ e
     in
     match expr with
     (* FIXME hack, should propagate properly *)
     | RegularExpr ((Choices _ | OptionActions _) as e) -> map_sub_exprs assign e
     | RegularExpr e -> assign e
     | WithDefaultParam (e, pos) -> with_default @@ OptionActions { choice = assign e; pos; kind = SetDefault }
-    | AssignDefault -> with_default @@ (Value typ)
-  end
+    | AssignDefault -> with_default (Value (Sql.make_collated ~collated:typ ()))
+  )
 
 and infer_schema env columns =
-(*   let all = tables |> List.map snd |> List.flatten in *)
   let refine = Attr_refinement.apply env.attr_refinement in
+  let expand pos schema =
+    List.map (fun x -> AttrWithSources { value = refine x; pos }) (star_columns schema), []
+  in
   let resolve1 = function
-    | { value = All; pos } ->
-      List.map (fun x -> AttrWithSources { value = refine x; pos }) env.schema, []
-    | { value = AllOf t; pos } ->
-      List.map (fun x -> AttrWithSources { value = refine x; pos }) (schema_of ~env t), []
+    | { value = All; pos } -> expand pos env.schema
+    | { value = AllOf t; pos } -> expand pos (schema_of ~env t)
     | { value = Expr ({ value = expr; pos = expr_pos }, alias); _ } ->
       let apply_alias col =
         Option.map_default
@@ -1138,7 +1316,15 @@ and infer_schema env columns =
           col alias
       in
       let resolve_expr = function
-        | Column c -> resolve_column ~env c.collated
+        | Column c ->
+          let column = resolve_column ~env c.collated in
+          (* The role describes storage in the source table, not a projected result column. *)
+          begin match clickhouse_column_role column.attr with
+          | None -> column
+          | Some role ->
+            let extra = Constraints.remove (Clickhouse_column role) column.attr.extra in
+            { column with attr = { column.attr with extra } }
+          end
         | e ->
           let _, t = resolve_types env e in
           let domain = get_or_failwith t in
@@ -1235,7 +1421,11 @@ and do_join (env, params, annotations) { From.src; kind; cond; _ } =
     | Natural | Using _ -> Schema.Join.common_columns cond env.schema src.rsrc_schema
     | On _ | Default -> []
   in
-  let schema = Schema.Join.join kind cond env.schema src.rsrc_schema in
+  let schema = Schema.Join.join
+    ~outer_join_padding:env.semantics.outer_join_padding
+    ~nullable_scope:env.semantics.nullable_scope
+    kind cond env.schema src.rsrc_schema
+  in
   let equated a =
     if constrains a then Attr_refinement.not_null (Qualified_attr.of_attr a) else Attr_refinement.empty in
   let inherited =
@@ -1258,7 +1448,9 @@ and do_join (env, params, annotations) { From.src; kind; cond; _ } =
   | Default | Natural | Using _ -> env, params, annotations
   | On e ->
     let env = { env with attr_refinement = Attr_refinement.add env.attr_refinement
-      (survives_padding (narrow_columns ~resolve:(resolve_column_opt ~env) ~constrains e)) } in
+      (survives_padding (narrow_columns
+        ~null_in_membership:env.semantics.null_in_membership
+        ~resolve:(resolve_column_opt ~env) ~constrains e)) } in
     (* TODO should use final schema (same as tables)? *)
     let (p, cond_annotations) = get_params { env with set_tyvar_strict = true } e in
     env, params @ p, merge_stmt_annotations annotations cond_annotations
@@ -1286,19 +1478,16 @@ and params_of_assigns env ss =
   get_params_l env exprs
 
 and get_params_of_res_expr env e =
+  let record_type annotations pos = function
+    | Some value -> { annotations with expr_types = { value; pos } :: annotations.expr_types }
+    | None -> annotations
+  in
   let rec loop (acc, annotations) e =
     match e with
     | ResSelect (_, p, select_annotations) ->
       List.rev p @ acc, merge_stmt_annotations select_annotations annotations
     | ResCase { value = { case; branches; else_; result_type }; pos } ->
-      let annotations =
-        match result_type with
-        | Some t ->
-          { annotations with
-            expr_types = { value = t; pos } :: annotations.expr_types }
-        | None -> annotations
-      in
-      let st = acc, annotations in
+      let st = acc, record_type annotations pos result_type in
       let st = Stdlib.Option.fold ~none:st ~some:(loop st) case in
       let st = List.fold_left (fun st { when_; then_ } -> loop (loop st when_) then_) st branches in
       Stdlib.Option.fold ~none:st ~some:(loop st) else_
@@ -1317,17 +1506,14 @@ and get_params_of_res_expr env e =
           List.rev p, merge_stmt_annotations order_annotations annotations
         | _ -> [], annotations
       in
-      let annotations =
-        match ret with
-        | Some t ->
-          { annotations with
-            expr_types = { value = t; pos = fn_pos } :: annotations.expr_types }
-        | None -> annotations
-      in
-      let (acc, annotations) = List.fold_left loop (acc, annotations) parameters in
+      let (acc, annotations) = List.fold_left loop (acc, record_type annotations fn_pos ret) parameters in
       p1 @ acc, annotations
     | ResInTupleList _
-    | ResValue _ -> acc, annotations
+    | ResValue _
+    | ResLambdaParam _ -> acc, annotations
+    | ResLambda (Unresolved_lambda _) -> failwith "untyped lambda after type assignment"
+    | ResLambda (Typed_lambda { lambda_body; lambda_type = _ }) ->
+      loop (acc, annotations) lambda_body
     | ResInChoice (param, kind, e) ->
       let (vars, annotations) = vars_of annotations e in
       ChoiceIn { param; kind; vars } :: acc, annotations
@@ -1364,8 +1550,8 @@ and params_of_order order final_schema env =
 
 and ensure_res_expr = function
   | Value x -> ResValue x.collated
-  | Param (x, m) -> ResParam (make_param ~id:x.id ~typ:(Source_type.to_infer_type x.typ), m)
-  | Inparam (x, m) -> ResInparam (make_param ~id:x.id ~typ:(Source_type.to_infer_type x.typ), m)
+  | Param (x, m) -> ResParam (map_param Source_type.to_infer_type x, m)
+  | Inparam (x, m) -> ResInparam (map_param Source_type.to_infer_type x, m)
   | Case { value = { case; branches; else_ }; pos } ->
     let res_case = Option.map ensure_res_expr case in
     let res_branches = List.map (fun { Sql.when_; then_ } ->
@@ -1382,7 +1568,7 @@ and ensure_res_expr = function
   | InTupleList { value = { param_id; _ }; _ } -> failed ~at:param_id.pos "ensure_res_expr InTupleList TBD"
   | Choices (p,_) -> failed ~at:p.pos "ensure_res_expr Choices TBD"
   | InChoice (p,_,_) -> failed ~at:p.pos "ensure_res_expr InChoice TBD"
-  | Column _ | Of_values _ -> fail "Not a simple expression"
+  | Column _ | Of_values _ | Lambda _ -> fail "Not a simple expression"
   | Fun { kind; _ } when Sql.is_grouping kind -> fail "Grouping function not allowed in simple expression"
   | Fun { kind; parameters; over; fn_pos; _ } ->
      ResFun { kind = source_fun_kind_to_infer kind; parameters = List.map ensure_res_expr parameters; over; fn_pos; ret = None } (* FIXME *)
@@ -1408,7 +1594,8 @@ and eval_nested env nested =
     env, params, Some from, merge_stmt_annotations (From.annotations from) annotations
   | None -> env, [], None, no_stmt_annotations
 
-and eval_select ~order env { source_pos; columns; from; where; group; having; } =
+and eval_select ~order env { source_pos; columns; from; array_join; prewhere; where; group; having; } =
+  let filters = option_list prewhere @ option_list where in
   let is_passthrough = columns <> [] && List.for_all (fun c -> match c.value with All | AllOf _ -> true | Expr _ -> false) columns in
   let child_scope =
     match env.scope with
@@ -1426,15 +1613,49 @@ and eval_select ~order env { source_pos; columns; from; where; group; having; } 
         failed ~at:c.pos "%s.* cannot expand a source parameter, list the columns explicitly" t.tn
       | AllOf _ | Expr _ -> ()) columns;
   let env = { from_env with scope = env.scope } in
+  let env, array_joins =
+    List.fold_left_map (fun env { joined_array; element_alias } ->
+      let (res, typ) = resolve_types env joined_array in
+      let array = get_or_failwith typ in
+      let element =
+        match array.t with
+        | Compound (Array element) -> element
+        | Any -> array
+        | Int | UInt64 | Text | Blob | Float | Bool | Datetime | Decimal _ | Union _ | StringLiteral _
+        | FloatingLiteral _ | Json_path | One_or_all | Json | Row_field _ | Compound (Map _ | Tuple _ | Fun _) ->
+          fail "ARRAY JOIN expects an array, got %s" (Type.show array)
+      in
+      let schema =
+        match element_alias, joined_array with
+        | Some alias, _ ->
+          env.schema @ [ { Schema.Source.Attr.attr = make_attribute' alias.value element; sources = [] } ]
+        | None, Column column ->
+          let joined = resolve_column ~env column.collated in
+          List.map (fun source_attr ->
+            if source_attr == joined
+            then { source_attr with Schema.Source.Attr.attr = { source_attr.Schema.Source.Attr.attr with domain = element } }
+            else source_attr)
+            env.schema
+        | None, _ -> fail "ARRAY JOIN of an expression requires an alias"
+      in
+      { env with schema }, get_params_of_res_expr env res)
+      env (Sql.array_join_items array_join)
+  in
+  let array_join_params, array_join_annotations = merge_params array_joins in
   let env = { env with query_has_grouping = List.length group > 0 } in
-  let narrow = Option.map_default (narrow_columns ~resolve:(resolve_column_opt ~env) ~constrains:(const true)) Attr_refinement.empty in
+  let narrow = Option.map_default
+    (narrow_columns
+      ~null_in_membership:env.semantics.null_in_membership
+      ~resolve:(resolve_column_opt ~env) ~constrains:(const true))
+    Attr_refinement.empty
+  in
   let grouping_keys = Qualified_attr.Set.of_list @@
     List.filter_map (fun e -> Option.map Qualified_attr.of_attr (as_column ~env e)) group
   in
   let narrow_having having =
     Attr_refinement.restrict_not_null (fun k -> Qualified_attr.Set.mem k grouping_keys) (narrow having) in
   let env = { env with attr_refinement =
-    Attr_refinement.keep_all [ env.attr_refinement; narrow where; narrow_having having ] } in
+    Attr_refinement.keep_all [ env.attr_refinement; narrow prewhere; narrow where; narrow_having having ] } in
   let projection, dynamic_aliases = make_dynamic_select ~env columns in
   let final_schema, result_aliases =
     infer_schema env projection
@@ -1470,27 +1691,48 @@ and eval_select ~order env { source_pos; columns; from; where; group; having; } 
   (* use schema without aliases here *)
   let (p1, column_annotations) = get_params_of_columns env projection in
   let env, (p3, where_annotations) =
-    let where_params env = get_params_opt { env with set_tyvar_strict = true } where in
+    let where_params env = get_params_l { env with set_tyvar_strict = true } filters in
     (* Some dialects support aliasing *)
-    if Dialect.Semantic.is_where_aliases_dialect () then
+    match env.semantics.where_alias_visibility with
+    | Sql_semantics.Where_alias_visibility.Select_aliases_visible ->
       let env = { env with schema = make_unique (Schema.Join.cross env.schema final_schema') } in
       env, where_params env
-    else
+    | Sql_semantics.Where_alias_visibility.Source_columns_only ->
       let sourced = { env with schema = List.filter (fun i -> i.Schema.Source.Attr.sources <> []) env.schema } in
       env, where_params sourced
   in
   (* ORDER BY, HAVING, GROUP BY allow have column without explicit referring to source if it's specified in SELECT *)
   let env = { env with schema = update_schema_with_aliases env.schema final_schema' } in
   let cardinality =
-    match from, where with
-    | None, None ->
+    let expands_rows =
+      match env.semantics.dialect with
+      | MySQL | PostgreSQL | SQLite | TiDB -> fun _ -> false
+      | ClickHouse ->
+        let rec expands = function
+          | Fun { fn_name; _ } when String.equal (String.lowercase_ascii fn_name) "arrayjoin" -> true
+          | Fun { kind = Agg _; over = None; _ } -> false (* arrayJoin inside an aggregate runs before it *)
+          | e -> List.exists expands (sub_exprs e)
+        in
+        expands
+    in
+    let result_expands =
+      exists_column_expr expands_rows projection
+      || List.exists (fun (expr, _) -> expands_rows expr) order in
+    let ungrouped_aggregate =
+      group = [] && exists_column_expr is_grouping projection && not (exists_column_expr is_windowing projection) in
+    match from, filters with
+    | _ when result_expands ->
+      `Nat
+    | _ when ungrouped_aggregate ->
+      if Option.is_some having then `Zero_one else `One
+    | _ when array_join <> [] || List.exists expands_rows (filters @ group @ option_list having) ->
+      `Nat
+    | None, [] when Option.is_none having ->
       `One
-    | None, Some _ ->
+    | None, _ ->
       `Zero_one
-    | Some _, _ when group = [] && exists_grouping projection && not (exists_windowing projection) ->
-      `One
-      (* TODO: analyse join types to determine if cardinality optimization can be done *)
-    | Some ((`Table t, _), []), Some w when matches_at_most_one_row ~env { Sql.table = t; alias = None } w ->
+    | Some ((`Table t, _), []), filters
+      when List.exists (matches_at_most_one_row ~env { Sql.table = t; alias = None }) filters ->
       `Zero_one
     | Some _, _ ->
       `Nat
@@ -1498,11 +1740,12 @@ and eval_select ~order env { source_pos; columns; from; where; group; having; } 
   let (p4, group_annotations) = get_params_l env group in
   let (p5, having_annotations) = get_params_opt env having in
   let final_schema, p2 =
-    Table_elimination.eliminate ~env ~from:resolved_from ~columns ~where ~group ~having ~order final_schema p2
+    let filters = filters @ Sql.array_join_exprs array_join in
+    Table_elimination.eliminate ~env ~from:resolved_from ~columns ~filters ~group ~having ~order final_schema p2
   in
   let annotations =
     List.fold_left merge_stmt_annotations no_stmt_annotations
-      [ from_annotations; column_annotations; where_annotations; group_annotations;
+      [ from_annotations; array_join_annotations; column_annotations; where_annotations; group_annotations;
         having_annotations ]
   in
   let annotations =
@@ -1526,7 +1769,7 @@ and eval_select ~order env { source_pos; columns; from; where; group; having; } 
           { pos; src_tbls; cte_tables = env.ctes; table_aliases }
           :: annotations.select_scopes }
   in
-  final_schema, p1 @ p2 @ p3 @ p4 @ p5, env, cardinality, annotations
+  final_schema, p1 @ p2 @ array_join_params @ p3 @ p4 @ p5, env, cardinality, annotations
 
 (** @return final schema, params and tables that can be referenced by outside scope *)
 and resolve_source env ((kind, alias) as source) =
@@ -1598,15 +1841,18 @@ and eval_source env (x, alias) =
       rsrc_annotations = annotations; rsrc_source_parameters = [] }
   | `Nested from ->
     let (env, p, from_, annotations) = eval_nested env (Some from) in
-    let s, _ = infer_schema env [dummy_loc All] in
     if Option.is_some alias then fail "No alias allowed on nested tables";
-    let s = attrs_only "Nested source cannot have dynamic columns" s in
+    let s = List.map (Attr_refinement.apply env.attr_refinement) env.schema in
     { rsrc_schema = s; rsrc_params = p; rsrc_tables = env.tables; rsrc_aliases = [];
       rsrc_dynamic = From.dynamic_columns from_; rsrc_physical_table = None;
       rsrc_annotations = annotations;
       rsrc_source_parameters = env.local_source_parameters }
   | `Table s ->
     let (name,s) = Tables_with_derived.get ~env s in
+    let s = List.filter (fun attr ->
+      match clickhouse_column_role attr with
+      | Some Ephemeral -> false
+      | Some (Materialized | Alias) | None -> true) s in
     let is_cte = List.exists (fun (n, _) -> n = name) env.ctes in
     let alias_tn = Option.map (fun { table_name; _ } -> table_name.value) alias in
     let sources = name :: Stdlib.Option.to_list alias_tn in
@@ -1629,15 +1875,16 @@ and eval_source env (x, alias) =
       )
     in
     let dummy_select exprs =
-      { source_pos = None; columns = exprs_to_cols exprs; from = None;
-        where = None; group = []; having = None }
+      { source_pos = None; columns = exprs_to_cols exprs; from = None; array_join = [];
+        prewhere = None; where = None; group = []; having = None }
     in
     let (s, p, annotations) = match row_constructor_list with
       | RowExprList [] -> fail "Each row of a VALUES clause must have at least one column"
       | RowExprList (exprs :: xs) ->
         let unions = List.map (fun exprs -> `Union, dummy_select exprs ) xs in
         let select = dummy_select exprs in
-        let select_complete = { select = select, unions; order=row_order; limit=row_limit; select_row_locking = None } in
+        let select_complete = { select = select, unions; order=row_order; limit_by = None; limit=row_limit;
+                                select_row_locking = None; settings = [] } in
         let (s, p, _, annotations) = eval_select_full env { select_complete; cte = None } in
         let s = attrs_only "VALUES cannot have dynamic columns" s in
         s, p, annotations
@@ -1652,26 +1899,21 @@ and eval_source env (x, alias) =
       rsrc_annotations = annotations; rsrc_source_parameters = [] }
 
 
-and eval_select_full env { select_complete; cte } =
+and eval_select_full ?(compound_env = fun env _ -> env) env { select_complete = stmt; cte } =
+  let env = { env with semantics = Dialect_semantics.apply_clickhouse_settings env.semantics stmt.settings } in
   let (ctes, p1, cte_annotations) =
-    Stdlib.Option.fold ~none:([], [], no_stmt_annotations) ~some:(eval_cte ~relation_binding:env.relation_binding) cte in
+    Stdlib.Option.fold ~none:([], [], no_stmt_annotations) ~some:(eval_cte env) cte in
   let env = { env with ctes = ctes @ env.ctes } in
-  let (s, p2, kind, annotations) =
-    eval_select_complete ~order:select_complete.order env select_complete
-  in
-  s, p1 @ p2, kind, merge_stmt_annotations cte_annotations annotations
+  let (s1, p2, env, cardinality, annotations) = eval_select ~order:stmt.order env (fst stmt.select) in
+  let (s, p3, kind, other_annotations) =
+    eval_compound ~env:(compound_env env s1) (p2, s1, cardinality, stmt) in
+  s, p1 @ p3, kind, merge_stmt_annotations cte_annotations (merge_stmt_annotations annotations other_annotations)
 
-and eval_select_complete ?(order = []) ?(compound_env = fun env _ -> env) env stmt =
-  let (s1, p1, env, cardinality, annotations) = eval_select ~order env (fst stmt.select) in
-  let (s, p, kind, other_annotations) =
-    eval_compound ~env:(compound_env env s1) (p1, s1, cardinality, stmt) in
-  s, p, kind, merge_stmt_annotations annotations other_annotations
-
-and eval_cte ~relation_binding { cte_items; is_recursive } =
+and eval_cte outer { cte_items; is_recursive } =
   let open Schema.Source in
   List.fold_left begin fun (acc_ctes, acc_vars, acc_annotations) cte ->
-    let env = { empty_env with ctes = acc_ctes; scope = Subquery;
-      relation_binding = if is_recursive then Inside_recursive_cte else relation_binding } in
+    let env = { (empty_env outer.semantics) with ctes = acc_ctes; scope = Subquery;
+      relation_binding = if is_recursive then Inside_recursive_cte else outer.relation_binding } in
     let table_name = make_table_name cte.cte_name.value in
     let a1 = Schema.Source.of_schema in
     let s1, p1, _kind, annotations =
@@ -1692,12 +1934,12 @@ and eval_cte ~relation_binding { cte_items; is_recursive } =
             let s2 = Schema.compound (Stdlib.Option.fold ~none:s1 ~some:a1 cte.cols) s1 in
             { env with ctes = (table_name, to_schema s2) :: env.ctes }
           in
-          eval_select_complete ~compound_env:self_cte env stmt
+          eval_select_full ~compound_env:self_cte env { select_complete = stmt; cte = None }
         | CteSharedQuery _ -> fail "Recursive CTEs with shared query currently are not supported"
       end
       else (
         match cte.stmt with
-        | CteInline stmt -> eval_select_complete env stmt
+        | CteInline stmt -> eval_select_full env { select_complete = stmt; cte = None }
         | CteSharedQuery shared_query_name ->
           let stmt = (Shared_queries.get shared_query_name.value).select in
           let s1, p1, kind, _ = eval_select_full env stmt in
@@ -1727,7 +1969,7 @@ and eval_cte ~relation_binding { cte_items; is_recursive } =
 
 and eval_compound ~env result =
   let (p1, s1, cardinality, stmt) = result in
-  let { select=(_select, other); order; limit; _; } = stmt in
+  let { select=(_select, other); order; limit_by; limit; _; } = stmt in
   let other = List.map snd other in
   let results = List.map (eval_select ~order:[] env) other in
   let (s2l, p2l) = List.split (List.map (fun (s, p, _, _, _) -> s, p) results) in
@@ -1752,20 +1994,25 @@ and eval_compound ~env result =
       |> List.map2 (fun column value -> AttrWithSources { column with value }) first
     )
   in
-  let (p3, order_annotations) =
-    let schema = List.concat_map (function
-      | AttrWithSources { value; _ } -> [value]
-      | DynamicWithSources (_, a) -> List.map (fun f -> f.Sql.field_attr) a
-    ) final_schema in
-    params_of_order order schema env in
-  let (p4,limit1) = match limit with Some (p,x) -> List.map (fun p ->
-    Single (make_param ~id:p.id ~typ:(Source_type.to_infer_type p.typ), Meta.empty())) p, x | None -> [],false in
+  let result_schema = List.concat_map (function
+    | AttrWithSources { value; _ } -> [value]
+    | DynamicWithSources (_, a) -> List.map (fun f -> f.Sql.field_attr) a
+  ) final_schema in
+  let (p3, order_annotations) = params_of_order order result_schema env in
+  let (p_limit_by, limit_by_annotations) =
+    match limit_by with
+    | Some { per_group = (params, _); by } ->
+      let (p_by, annotations) = params_of_order (List.map (fun e -> e, None) by) result_schema env in
+      limit_parameters params @ p_by, annotations
+    | None -> [], no_stmt_annotations
+  in
+  let (p4, limit1) = match limit with Some (params, x) -> limit_parameters params, x | None -> [], false in
   (* Schema.check_unique schema; *)
   let cardinality =
     if limit1 && cardinality = `Nat then `Zero_one
     else cardinality in
-  final_schema, (p1 @ List.flatten p2l @ p3 @ p4 : var list), Stmt.Select cardinality,
-  merge_stmt_annotations annotations order_annotations
+  final_schema, (p1 @ List.flatten p2l @ p3 @ p_limit_by @ p4 : var list), Stmt.Select cardinality,
+  List.fold_left merge_stmt_annotations annotations [order_annotations; limit_by_annotations]
 
 let update_tables ~env sources ss w =
   let schema = Schema.cross_all @@ List.map (fun src -> src.rsrc_schema) sources in
@@ -1782,59 +2029,28 @@ let update_tables ~env sources ss w =
   p0 @ p1 @ p2,
   List.fold_left merge_stmt_annotations source_annotations [ assign_annotations; where_annotations ]
 
-let annotate_select select attrs =
+let annotate_select ~dialect select attrs =
   let (select1,compound) = select.select in
-  let apply_to_columns cols attrs =
-    let rec loop acc cols attrs =
-      match cols, attrs with
-      | [], [] -> List.rev acc
-      | ({ value = (All | AllOf _); _ }) :: _, _ -> fail "Asterisk not supported"
-      | { value = Expr (loc, name); pos = col_pos } :: cols, a :: attrs ->
-        let e = push_meta ~meta_of:(const None) a.meta loc.value in
-        let t = a.domain in
-        loop ({ value = Expr ({ loc with value = Fun { fn_name = "insert_select"; kind = (F (Typ t, [Typ t])); parameters = [e]; over = None; fn_pos = loc.pos } }, name); pos = col_pos } :: acc) cols attrs
-      | _, [] | [], _ -> fail "Select cardinality doesn't match Insert"
-    in
-    loop [] cols attrs
+  let annotate col (a : attr) =
+    match col with
+    | { value = (All | AllOf _); _ } -> fail "Asterisk not supported"
+    | { value = Expr (loc, name); _ } ->
+      let e = push_meta ~meta_of:(const None) a.meta loc.value in
+      let value =
+        match dialect with
+        | Dialect.ClickHouse -> column_assignment ~pos:loc.pos a.domain e
+        | MySQL | PostgreSQL | SQLite | TiDB ->
+          Sql.fn "insert_select" (F (Typ a.domain, [Typ a.domain])) [e] |> Sql.with_pos loc.pos
+      in
+      { col with value = Expr ({ loc with value }, name) }
   in
-  let select1' = { select1 with columns = apply_to_columns select1.columns attrs } in
-  let compound' = List.map (fun (op, sel) -> (op, { sel with columns = apply_to_columns sel.columns attrs })) compound in
-  { select with select = (select1', compound') }
-
-let resolve_on_conflict_clause ~env tn' = Option.map_default (function
-  | {value = On_conflict { action; attrs; }; _ } ->
-    let names = List.map (fun attr -> attr.cname) attrs in
-    let composite_primary_key = Constraint.make_composite_primary names in
-    let composite_unique = Constraint.make_composite_unique names in
-    List.iter (fun col ->
-      let resolved = resolve_column ~env col in
-      if (Constraints.disjoint (Constraints.of_list [
-        Unique; PrimaryKey;
-        composite_primary_key;
-        composite_unique
-      ]) resolved.attr.extra ) then
-        fail "Schema Error: ON CONFLICT clause (%s) does not match the PRIMARY KEY or UNIQUE constraint for column: %s"
-          (names |> String.concat ", ")
-          col.cname
-    ) attrs;
-    begin match action with
-    | Do_nothing -> []
-    | Do_update values ->
-        let ss = List.map (function
-          (*
-            The SET and WHERE clauses in ON CONFLICT DO UPDATE have access
-            to the existing row using the table's name (or an alias),
-            and to rows proposed for insertion using the special excluded table.
-            From our perspective, it is the same as accessing the table into which we write.
-          *)
-         | col, RegularExpr (Column { collated = { cname ; tname = Some { tn = "excluded"; db }; cpos }; collation }) ->
-          col, RegularExpr(Column { collated = { cname; tname = Some { tn = tn'; db }; cpos }; collation })
-         | e -> e
-        ) values in
-        ss
-    end
-  | { value = On_duplicate { assignments; }; _ } -> assignments
-) []
+  let apply sel =
+    match List.map2 annotate sel.columns attrs with
+    | columns -> { sel with columns }
+    | exception List.Different_list_size _ -> fail "Select cardinality doesn't match Insert"
+  in
+  let select1 = apply select1 in
+  { select with select = select1, List.map (fun (op, sel) -> op, apply sel) compound }
 
 let with_constraints attrs constraints : Schema.t =
   let constraints_table : (string, Constraints.t) Hashtbl.t = Hashtbl.create (List.length attrs) in
@@ -1879,7 +2095,8 @@ let with_constraints attrs constraints : Schema.t =
   ) attrs
 
 
-let rec eval ~relation_binding (stmt:Sql.stmt) =
+let rec eval ~relation_binding semantics (stmt:Sql.stmt) =
+  let empty_env = empty_env semantics in
   let open Stmt in
   let open Schema.Source in
   let open Attr in
@@ -1900,7 +2117,7 @@ let rec eval ~relation_binding (stmt:Sql.stmt) =
         table_defs = [ located_name, List.map (fun (c : Alter_action_attr.t) -> c.name) schema ] }
   | Create (located_name, Like source) ->
       let schema = List.map Alter_action_attr.from_attr (Tables.get_schema source) in
-      eval ~relation_binding (Create (located_name, Schema { schema; constraints = []; indexes = [] }))
+      eval ~relation_binding semantics (Create (located_name, Schema { schema; constraints = []; indexes = [] }))
   | Create ({ value = name; _ } as located_name, Select { value=select; _ }) ->
       let (schema, params, _, annotations) = eval_select_full empty_env select in
       let schema = attrs_only "CREATE TABLE AS SELECT cannot have dynamic columns" schema in
@@ -1989,121 +2206,108 @@ let rec eval ~relation_binding (stmt:Sql.stmt) =
       Schema.project cols (Tables.get_schema ci_table) |> ignore;
       Tables.index_add ci_table ~index_name:ci_name ~kind:ci_kind ~cols;
       [], [], CreateIndex ci_name, no_stmt_annotations
-  | Insert { target=table; action=`Values (names, values); on_conflict_clause; _ } ->
-    let expect = values_or_all table names in
-    let t = Tables.get_schema table in
-    let schema = Schema.Source.of_schema ~sources:[table] t in
-    let env = { empty_env with tables = [Table_columns (Tables.get table)]; schema; } in
-    begin match values with
-    | None ->
+  | Insert { target = table; action; on_conflict_clause; _ } ->
+    let target = Tables.get table in
+    let target_schema = snd target in
+    let schema = Schema.Source.of_schema ~sources:[table] target_schema in
+    let env = { empty_env with tables = [Table_columns target]; schema } in
+    let expected = function
+      | None -> List.filter is_ordinary_column target_schema
+      | Some names ->
+        begin match semantics.omitted_insert_column with
+        | Sql_semantics.Omitted_insert_column.Filled_with_type_default -> ()
+        | Requires_declared_default ->
+          let open Constraints in
+          let missing = List.filter_map (fun { extra; name; _ } ->
+            if mem NotNull extra && not (mem Autoincrement extra || mem WithDefault extra || List.mem name names)
+            then Some name else None) target_schema in
+          if missing <> [] then fail "Fields: (%s) don't have a default value" (String.concat "," missing)
+        end;
+        let columns = Schema.project names target_schema in
+        List.iter (fun attr ->
+          match clickhouse_column_role attr with
+          | Some (Materialized | Alias) -> fail "Cannot insert into computed column %s" attr.name
+          | Some Ephemeral | None -> ()) columns;
+        columns
+    in
+    let conflict_assigns () =
+      match on_conflict_clause with
+      | None -> []
+      | Some { value = On_duplicate { assignments }; _ } -> assignments
+      | Some { value = On_conflict { action; attrs }; _ } ->
+        let names = List.map (fun attr -> attr.cname) attrs in
+        let allowed = Constraints.of_list
+          [Unique; PrimaryKey; Constraint.make_composite_primary names; Constraint.make_composite_unique names] in
+        List.iter (fun col ->
+          let resolved = resolve_column ~env col in
+          if Constraints.disjoint allowed resolved.attr.extra then
+            fail "Schema Error: ON CONFLICT clause (%s) does not match the PRIMARY KEY or UNIQUE constraint for column: %s"
+              (String.concat ", " names) col.cname) attrs;
+        match action with
+        | Do_nothing -> []
+        | Do_update values ->
+          (* The proposed row appears as [excluded]; resolve it against the target schema. *)
+          List.map (function
+            | col, RegularExpr (Column ({ collated = { tname = Some { tn = "excluded"; db }; _ } as c; _ } as e)) ->
+              col, RegularExpr (Column { e with collated = { c with tname = Some { tn = table.tn; db } } })
+            | assignment -> assignment) values
+    in
+    let finish inferred (params, annotations) assigns =
+      let params2, conflict_annotations = params_of_assigns { env with is_update = true } assigns in
+      [], params @ params2, Insert (inferred, table), merge_stmt_annotations annotations conflict_annotations
+    in
+    begin match action with
+    | `Values (names, None) ->
+      let expect = expected names in
       [], [], Insert (Some (Values, expect), table), no_stmt_annotations
-    | Some values ->
-      let vl = List.map List.length values in
+    | `Values (names, Some values) ->
+      let expect = expected names in
       let cl = List.length expect in
-      if List.exists (fun n -> n <> cl) vl then
+      if List.exists (fun tuple -> List.length tuple <> cl) values then
         fail "Expecting %u expressions in every VALUES tuple" cl;
       (* pair up columns with inserted values *)
-      let assigns = values |> List.map (fun tuple ->
-        List.combine
-        (List.map (fun a -> {cname=a.name; tname=None; cpos = dummy_pos}) expect)
-        tuple
-      ) in
-      let resolved = List.concat_map (fun l ->
-        let resolved = resolve_column_assignments ~env l in
-        List.map2 (fun e (c, _) ->
-          let (res, t) = resolve_types env e in
-          let (params, annotations) = get_params_of_res_expr env res in
-          c, params, get_or_failwith t, annotations
-        ) resolved l
-      ) assigns in
-      (*
-        DDL:
-        -- [sqlgg] non_nullifiable=true
-        col INT NULL
-
-        INSERT with multiple VALUES:
-        INSERT INTO t (col) VALUES
-          (42),     -- col: Int (strict)
-          (NULL),   -- col: Int? (nullable)
-          (@param); -- col: Int? (inferred as nullable)
-
-        Flow:
-        DDL column type: Int?          (nullable from schema)
-          ↓
-        VALUES row 1:    Int           (strict literal)
-        ....
-          ↓
-        Aggregated type: Int?          (nullable wins)
-          ↓
-        VALUES(col) type: Int?         (overall nullable)
-
-        - ON DUPLICATE KEY UPDATE - this is part of UPDATE and should be checked then for non_nullifiable
-        this is why we build env.insert_resolved_types
-      *)
-      List.iter (fun (c, _, t, _) ->
-        match Hashtbl.find_opt env.insert_resolved_types c.cname with
-        | None ->
-          Hashtbl.add env.insert_resolved_types c.cname t
-        | Some t0 ->
-          Hashtbl.replace env.insert_resolved_types c.cname
-          { t with Type.nullability = Type.common_nullability [t; t0] }
-      ) resolved;
-      let p1 = List.concat_map (fun (_, params, _, _) -> params) resolved in
-      let value_annotations =
-        List.fold_left (fun annotations (_, _, _, next) ->
-          merge_stmt_annotations annotations next)
-          no_stmt_annotations resolved
+      let columns = List.map (fun a -> make_col_name a.name) expect in
+      let resolve_assignments = resolve_column_assignments ~env in
+      let resolved = List.concat_map (fun tuple ->
+        List.map2 (fun e c ->
+          let res, typ = resolve_types env e in
+          c.cname, get_or_failwith typ, get_params_of_res_expr env res
+        ) (resolve_assignments (List.combine columns tuple)) columns
+      ) values in
+      (* VALUES(col) in the conflict clause sees the combined nullability of all rows. *)
+      let writes = List.map (fun (name, t, writes) ->
+        let t =
+          match Hashtbl.find_opt env.insert_resolved_types name with
+          | None -> t
+          | Some t0 -> { t with Type.nullability = Type.common_nullability [t; t0] }
+        in
+        Hashtbl.replace env.insert_resolved_types name t;
+        writes
+      ) resolved in
+      finish None (merge_params writes) (conflict_assigns ())
+    | `Param (names, param_id) ->
+      let assigns = conflict_assigns () in
+      let expect = expected names in
+      List.iter (fun a -> Hashtbl.add env.insert_resolved_types a.attr.name a.attr.domain) schema;
+      finish None ([TupleList (param_id, Insertion expect)], no_stmt_annotations) assigns
+    | `Select (names, select) ->
+      let expect = expected names in
+      let select_complete = annotate_select ~dialect:semantics.dialect select.select_complete expect in
+      let (schema, params, _, annotations) = eval_select_full env { select with select_complete } in
+      let schema = attrs_only "INSERT ... SELECT cannot have dynamic columns" schema in
+      ignore (Schema.compound
+        (Schema.Source.of_schema expect)
+        (Schema.Source.of_schema (Schema.Source.to_schema schema))); (* test equal types once more (not really needed) *)
+      let assigns = conflict_assigns () in
+      List.iter2 (fun a1 a2 -> Hashtbl.add env.insert_resolved_types a2.name a1.attr.domain) schema expect;
+      finish None (params, annotations) assigns
+    | `Set ss ->
+      let inferred, writes = match ss with
+      | None -> Some (Assign, target_schema), ([], no_stmt_annotations)
+      | Some ss -> None, params_of_assigns env ss
       in
-      let conflict_assigns = resolve_on_conflict_clause ~env table.tn on_conflict_clause in
-      let (params2, conflict_annotations) =
-        params_of_assigns { env with is_update = true } conflict_assigns in
-      [], p1 @ params2, Insert (None, table),
-      merge_stmt_annotations value_annotations conflict_annotations
+      finish inferred writes (conflict_assigns ())
     end
-  | Insert { target=table; action=`Param (names, param_id); on_conflict_clause; _ } ->
-    let schema = Schema.Source.of_schema ~sources:[table] (Tables.get_schema table) in
-    let env = { empty_env with tables = [Table_columns (Tables.get table)]; schema; } in
-    let conflict_assigns = resolve_on_conflict_clause ~env table.tn on_conflict_clause in
-    let expect = values_or_all table names in
-    List.iter (fun a -> Hashtbl.add env.insert_resolved_types a.attr.name a.attr.domain ) schema;
-    let (params2, annotations) =
-      params_of_assigns { env with is_update = true } conflict_assigns
-    in
-    let params = [ TupleList (param_id, Insertion expect) ] in
-    [], params @ params2, Insert (None, table), annotations
-  | Insert { target=table; action=`Select (names, select); on_conflict_clause; _ } ->
-    let expect = values_or_all table names in
-    let env = { empty_env with tables = [Table_columns (Tables.get table)];
-      schema = Schema.Source.of_schema ~sources:[table] (Tables.get_schema table);
-    } in
-    let select_complete = annotate_select select.select_complete expect in
-    let select = { select with select_complete } in
-    let (schema, params, _, annotations) = eval_select_full env select in
-    let schema = attrs_only "INSERT ... SELECT cannot have dynamic columns" schema in
-    ignore (Schema.compound
-      (Schema.Source.of_schema expect)
-      (Schema.Source.of_schema (Schema.Source.to_schema schema))); (* test equal types once more (not really needed) *)
-    let conflict_assigns = resolve_on_conflict_clause ~env table.tn on_conflict_clause in
-    List.iter2 (fun a1 a2 -> Hashtbl.add env.insert_resolved_types a2.name a1.attr.domain ) schema expect;
-    let (params2, conflict_annotations) =
-      params_of_assigns { env with is_update = true } conflict_assigns in
-    [], params @ params2, Insert (None,table),
-    merge_stmt_annotations annotations conflict_annotations
-  | Insert { target=table; action=`Set ss; on_conflict_clause; _ } ->
-    let env = { empty_env with tables = [Table_columns (Tables.get table)];
-      schema = Schema.Source.of_schema ~sources:[table] (Tables.get_schema table);
-    } in
-    let (params, annotations, inferred) = match ss with
-    | None -> [], no_stmt_annotations, Some (Assign, Tables.get_schema table)
-    | Some ss ->
-      let (params, annotations) = params_of_assigns env ss in
-      params, annotations, None
-    in
-    let conflict_assigns = resolve_on_conflict_clause ~env table.tn on_conflict_clause in
-    let (params2, conflict_annotations) =
-      params_of_assigns { env with is_update = true } conflict_assigns in
-    [], params @ params2, Insert (inferred,table),
-    merge_stmt_annotations annotations conflict_annotations
   | Delete (table, where) ->
     let t = Tables.get table in
     let (p, annotations) = get_params_opt { empty_env with tables=[Table_columns t];
@@ -2114,10 +2318,10 @@ let rec eval ~relation_binding (stmt:Sql.stmt) =
   | DeleteMulti (targets, tables, where) ->
     (* use dummy columns to verify targets match the provided tables  *)
     let select =
-      ({ source_pos = None; columns = [dummy_loc All]; from = Some tables;
-         where; group = []; having = None }, [])
+      ({ source_pos = None; columns = [dummy_loc All]; from = Some tables; array_join = [];
+         prewhere = None; where; group = []; having = None }, [])
     in
-    let select_complete = { select; order = []; limit = None; select_row_locking = None } in
+    let select_complete = { select; order = []; limit_by = None; limit = None; select_row_locking = None; settings = [] } in
     let (_attrs, params, _, annotations) =
       eval_select_full empty_env {select_complete; cte=None }
     in
@@ -2134,7 +2338,7 @@ let rec eval ~relation_binding (stmt:Sql.stmt) =
     begin match stmt with
     | None -> [], p, Other, no_stmt_annotations
     | Some stmt ->
-      let (schema, p2, kind, annotations) = eval ~relation_binding:Source_parameter.Outside_select stmt in
+      let (schema, p2, kind, annotations) = eval ~relation_binding:Source_parameter.Outside_select semantics stmt in
       schema, p @ p2, kind, annotations
     end
   | Update (table,ss,w,o,lim) ->
@@ -2151,8 +2355,7 @@ let rec eval ~relation_binding (stmt:Sql.stmt) =
     in
     let env = { env with schema = update_schema_with_aliases [] r; is_update = true } in
     let (p3, order_annotations) = params_of_order o [] { env with tables } in
-    let lim = List.map (fun p -> make_param ~id:p.id ~typ:(Source_type.to_infer_type p.typ)) lim in
-    [], params @ p3 @ List.map (fun p -> Single (p, Meta.empty())) lim, Update (Some table),
+    [], params @ p3 @ limit_parameters lim, Update (Some table),
     merge_stmt_annotations annotations order_annotations
   | UpdateMulti (from,ss,w,o,lim) ->
     let env = { empty_env with is_update = true } in
@@ -2160,8 +2363,7 @@ let rec eval ~relation_binding (stmt:Sql.stmt) =
     let (params, annotations) = update_tables ~env [src] ss w in
     let (p3, order_annotations) =
       params_of_order o [] { env with schema = src.rsrc_schema; tables = src.rsrc_tables } in
-    let lim = List.map (fun p -> make_param ~id:p.id ~typ:(Source_type.to_infer_type p.typ)) lim in
-    [], params @ p3 @ List.map (fun p -> Single (p, Meta.empty())) lim, Update None,
+    [], params @ p3 @ limit_parameters lim, Update None,
     merge_stmt_annotations annotations order_annotations
   | Select select ->
     let (schema, params, kind, annotations) = eval_select_full { empty_env with relation_binding } select in
@@ -2393,25 +2595,26 @@ type result = {
   source_parameters : Source_parameter.t list;
 }
 
-let scope_of ?cte from =
+let scope_of semantics ?cte from =
+  let root = { (empty_env semantics) with relation_binding = Open ignore } in
   let (ctes, _, cte_annotations) =
-    Stdlib.Option.fold ~none:([], [], no_stmt_annotations) ~some:(eval_cte ~relation_binding:(Open ignore)) cte in
+    Stdlib.Option.fold ~none:([], [], no_stmt_annotations) ~some:(eval_cte root) cte in
   let (_, _, _, from_annotations) =
-    eval_nested { empty_env with ctes; scope = Subquery; relation_binding = Open ignore } from
+    eval_nested { root with ctes; scope = Subquery } from
   in
   merge_stmt_annotations cte_annotations from_annotations
 
-let eval_parsed sql { Parser.stmt; dialect_features } =
+let eval_parsed semantics sql { Parser.stmt; dialect_features } =
   let demands = ref [] in
   let relation_binding = Source_parameter.Open (tuck demands) in
-  let schema, vars, kind, annotations = eval ~relation_binding stmt in
+  let schema, vars, kind, annotations = eval ~relation_binding semantics stmt in
   let sql, implicit_vars = complete_sql kind sql in
   let vars = unify_params ~relation_binding (vars @ implicit_vars) in
   let typed = { sql; schema; vars; kind } in
   let evaluate select =
     let relation_binding = Source_parameter.Open ignore in
     try
-      let columns, vars, _, _ = eval_select_full { empty_env with scope = Subquery; relation_binding } select in
+      let columns, vars, _, _ = eval_select_full { (empty_env semantics) with scope = Subquery; relation_binding } select in
       let columns = Schema.Source.to_schema (attrs_only "Reusable relation must have fixed columns" columns) in
       Ok (columns, unify_params ~relation_binding vars)
     with exn when Parser_utils.is_reportable_sql_error exn -> Error exn
@@ -2442,4 +2645,4 @@ let eval_parsed sql { Parser.stmt; dialect_features } =
             List.map (fun (scope : select_scope) -> { scope with src_tbls = List.map fill_columns scope.src_tbls })
               annotations.select_scopes } }
 
-let parse sql = eval_parsed sql (Parser.parse_stmt sql)
+let parse semantics sql = eval_parsed semantics sql (Parser.parse_stmt semantics sql)

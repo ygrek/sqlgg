@@ -55,16 +55,16 @@ let make (document : Document.t) offset =
       else
         match lexeme.token with
         | PARAM { value = Some _; _ } -> Some (start + 1, stop)
-        | IDENT _ | TYPE _ -> Some pos
-        | token when Sql_lexer.is_keyword token -> Some pos
+        | token when Option.is_some (Recover_parser.ident_name token) || Sql_lexer.is_fixed_keyword token ->
+          Some pos
         | _ -> None
     in
     Option.bind stmt (fun (stmt : Statements.t) ->
-      List.find_map (range (fst stmt.pos)) (Recover_parser.tokens stmt.text))
+      List.find_map (range (fst stmt.pos)) (Recover_parser.tokens document.semantics stmt.text))
     |> Option.value ~default:(offset, offset)
   in
   let opaque =
-    Statements.lexemes text
+    Statements.lexemes ~semantics:document.semantics text
     |> Seq.take_while (fun ((start, _), _) -> start <= offset)
     |> Seq.exists (fun (pos, lexeme) ->
       match lexeme with
@@ -111,8 +111,8 @@ let make (document : Document.t) offset =
     in
     let base = fst stmt.pos in
     let hole_start = start - base in
-    let run = Recover_parser.run stmt.text hole_start in
-    let full = Recover_parser.run stmt.text (String.length stmt.text) in
+    let run = Recover_parser.run document.semantics stmt.text hole_start in
+    let full = Recover_parser.run document.semantics stmt.text (String.length stmt.text) in
     let hole_end = hole_start + String.length hole in
     let next =
       List.find_map (fun (lexeme : Recover_parser.lexeme) ->
@@ -175,7 +175,7 @@ let make (document : Document.t) offset =
       in
       recovery_sources, sources
     in
-    let functions = Sql.Function.names () in
+    let functions = Dialect_semantics.function_names document.semantics in
     let role = function
       | Recover_parser.Table_name ->
         let has_column symbol name =
@@ -211,7 +211,9 @@ let make (document : Document.t) offset =
         listing_items ~rank:(Fun.const Rank.source) ~kind:Module
           ~kind_name:"source" sources
       | Function_name ->
-        functions |> List.filter (fun name -> not (Prelude.String_map.mem name Sql_lexer.keywords)) |> List.map function_item
+        functions
+        |> List.filter (fun name -> not (Sql_lexer.is_fixed_keyword (Sql_lexer.get_ident document.semantics.dialect name)))
+        |> List.map function_item
     in
     let completions =
       match slot with
@@ -235,10 +237,8 @@ let make (document : Document.t) offset =
           (Symbol.find_opt sources q)
       | Name roles ->
         let keywords =
-          Prelude.String_map.to_seq Sql_lexer.keywords
-          |> Seq.filter (fun (_, token) ->
-            Option.is_none (Recover_parser.ident_name token)
-            && Recover_parser.accepts run token)
+          Prelude.String_map.to_seq Sql_lexer.fixed_keywords
+          |> Seq.filter (fun (_, token) -> Recover_parser.accepts run token)
           |> Seq.map (fun (keyword, _) ->
             if List.exists (String.equal keyword) functions then function_item keyword
             else

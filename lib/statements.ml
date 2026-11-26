@@ -42,15 +42,15 @@ type lexeme = [
   | `Bad_props
 ]
 
-let lexemes text : (Sql.Pos.t * lexeme) Seq.t =
+let lexemes ~semantics text : (Sql.Pos.t * lexeme) Seq.t =
   let lexbuf = Lexing.from_string text in
   Seq.of_dispenser (fun () ->
     let start = lexbuf.Lexing.lex_curr_pos in
-    match Sql_lexer.ruleStatement lexbuf with
+    match Sql_lexer.ruleStatement semantics.Dialect_semantics.dialect lexbuf with
     | `Eof -> None
     | #lexeme as lexeme -> Some ((start, lexbuf.Lexing.lex_curr_pos), lexeme))
 
-let split text =
+let split ~semantics text =
   let index = Line_index.make text in
   let initial = Prefix ([], []) in
   let take origin state (start, end_) =
@@ -157,7 +157,7 @@ let split text =
         let (acc, state) = step origin (acc, state) item in
         acc, state, follow origin item)
       ([], initial, { file = None; line = 1 })
-      (lexemes text)
+      (lexemes ~semantics text)
   in
   List.rev (finish_all acc state)
 

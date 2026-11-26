@@ -26,7 +26,7 @@ module Kind_class = struct
     | Datetime -> Some Datetime
     | Json -> Some Json
     | Union { ctors; _ } -> Some (Enum (Sql.Type.Enum_kind.Ctors.elements ctors))
-    | Any | Row_field _ -> None
+    | Any | Row_field _ | Compound _ -> None
 end
 
 type order =

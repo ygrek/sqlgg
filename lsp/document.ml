@@ -82,6 +82,7 @@ type t = {
   statements : checked_statement array;
   index : Symbol.t Symbol.Index.t;
   snapshot : Compile.state;
+  semantics : Dialect_semantics.t;
 }
 
 let find_statement t offset =
@@ -102,7 +103,7 @@ let find_reusable_opt t name =
 let assoc_string name l =
   List.find_map (fun (key, x) -> if String.equal key name then Some x else None) l
 
-let check ~file (stmt : Statements.t) =
+let check ~(semantics : Dialect_semantics.t) ~file (stmt : Statements.t) =
   let tn (name : Sql.table_name) = name.tn in
   let props_errors = List.map (fun (pos, msg) -> { pos; msg }) stmt.errors in
   let base = fst stmt.pos in
@@ -123,14 +124,14 @@ let check ~file (stmt : Statements.t) =
     in
     let scope ?cte from =
       try
-        let annotations = Syntax.scope_of ?cte from in
+        let annotations = Syntax.scope_of semantics ?cte from in
         annotations.src_tbls, annotations.cte_defs, annotations.table_aliases
       with
       | Out_of_memory as exn -> raise exn
       | _ -> [], [], []
     in
     let recovery_scope sql =
-      let run = Recover_parser.run sql (String.length sql) in
+      let run = Recover_parser.run semantics sql (String.length sql) in
       scope (cross run.trace.sources)
     in
     let from_stmt : Sql.stmt -> _ = function
@@ -149,7 +150,7 @@ let check ~file (stmt : Statements.t) =
     match exn with
     | Parser_utils.Error _ -> recovery_scope stmt.text
     | _ ->
-      match Parser.parse_stmt stmt.text with
+      match Parser.parse_stmt semantics stmt.text with
       | exception Parser_utils.Error _ -> recovery_scope stmt.text
       | { Parser.stmt; _ } -> from_stmt stmt
   in
@@ -176,14 +177,14 @@ let check ~file (stmt : Statements.t) =
                dialect_errors =
                  List.map error_of_diagnostic
                    (Analysis.dialect_diagnostics
-                      ~dialect:!Dialect.selected result.dialect_features);
+                      ~dialect:semantics.dialect result.dialect_features);
                new_table = new_table result.annotations.table_defs },
     result.annotations
   in
   let compile () =
-    match Compile.statement ~dynamic_select stmt with
+    match Compile.statement ~semantics ~dynamic_select stmt with
     | Compile.Verbatim -> `Verbatim, Syntax.no_stmt_annotations
-    | Compile.Reusable parsed -> success (Syntax.eval_parsed stmt.text parsed)
+    | Compile.Reusable parsed -> success (Syntax.eval_parsed semantics stmt.text parsed)
     | Compile.Not_reusable ->
       `Rejected { pos = stmt.pos; msg = "include=reuse requires a SELECT statement" }, Syntax.no_stmt_annotations
     | Compile.Executable result -> success result
@@ -273,11 +274,11 @@ let check ~file (stmt : Statements.t) =
     | `Checked checked -> Checked checked
   in
   { pos = stmt.pos; name = Props.name stmt.props; props_errors;
-    tokens = lazy (Recover_parser.tokens stmt.text); analysis; outcome }
+    tokens = lazy (Recover_parser.tokens semantics stmt.text); analysis; outcome }
 
 module Cache = struct
   module Schema_key = struct
-    type t = Dialect.t * string list [@@deriving eq, hash]
+    type t = Dialect_semantics.t * string list [@@deriving eq, hash]
   end
 
   module Schemas = Hashtbl.Make (Schema_key)
@@ -303,10 +304,10 @@ module Cache = struct
   let forget cache path = Hashtbl.remove cache.documents path
 end
 
-let analyze ?(cache = Cache.create ()) ~path text =
-  let apply ~file index blocks =
+let analyze ?(cache = Cache.create ()) ?config ~path text =
+  let apply ~semantics ~file index blocks =
     List.fold_left_map (fun index block ->
-      let stmt = check ~file block in
+      let stmt = check ~semantics ~file block in
       let statement = { block; stmt } in
       match stmt.outcome with
       | Checked { new_table = Some table; _ } ->
@@ -320,18 +321,20 @@ let analyze ?(cache = Cache.create ()) ~path text =
       stat.st_mtime
     with Unix.Unix_error _ -> 0.
   in
-  let { Project.schema_files; dialect; _ } =
-    match Project.locate path with
-    | None -> Project.default
+  let project =
+    let config = match config with Some _ -> config | None -> Project.locate path in
+    match config with
+    | None -> Ok Project.default
     | Some config ->
       match Hashtbl.find_opt cache.projects config with
-      | Some entry when List.equal Float.equal entry.stamps (List.map mtime entry.project.watch_paths) -> entry.project
+      | Some entry when List.equal Float.equal entry.stamps (List.map mtime entry.project.watch_paths) ->
+        Ok entry.project
       | Some _ | None ->
-        let project = Project.load config in
-        Hashtbl.replace cache.projects config { Cache.stamps = List.map mtime project.watch_paths; project };
-        project
+        Project.load config |> Result.map (fun (project : Project.t) ->
+          Hashtbl.replace cache.projects config { Cache.stamps = List.map mtime project.watch_paths; project };
+          project)
   in
-  Dialect.set_selected dialect;
+  project |> Result.map @@ fun { Project.schema_files; semantics; _ } ->
   let same_file a b =
     let id file =
       match Unix.stat file with
@@ -344,8 +347,9 @@ let analyze ?(cache = Cache.create ()) ~path text =
   in
   let files = List.filter (fun file -> not (same_file file path)) schema_files in
   let stamps = List.map mtime files in
+  let schema_key = semantics, files in
   let schema =
-    match Cache.Schemas.find_opt cache.schemas (dialect, files) with
+    match Cache.Schemas.find_opt cache.schemas schema_key with
     | Some entry when List.equal Float.equal entry.stamps stamps -> entry
     | Some _ | None ->
       Analysis.with_context @@ fun () ->
@@ -353,23 +357,24 @@ let analyze ?(cache = Cache.create ()) ~path text =
         match In_channel.with_open_bin file In_channel.input_all with
         | exception Sys_error _ -> index
         | text ->
-          let blocks = List.map fst (Statements.pair_downs (Statements.split text)) in
-          let (index, _) = apply ~file index blocks in
+          let blocks = List.map fst (Statements.pair_downs (Statements.split ~semantics text)) in
+          let (index, _) = apply ~semantics ~file index blocks in
           index
       in
       let index = List.fold_left load Symbol.Index.empty files in
       let schema = { Cache.stamps; snapshot = Compile.snapshot (); index } in
-      Cache.Schemas.replace cache.schemas (dialect, files) schema;
+      Cache.Schemas.replace cache.schemas schema_key schema;
       schema
   in
   match Hashtbl.find_opt cache.documents path with
   | Some doc when String.equal doc.result.text text && doc.schema == schema -> doc.result
   | Some _ | None ->
     Analysis.with_context ~context:schema.snapshot @@ fun () ->
-    let blocks = Statements.split text in
-    let (index, statements) = apply ~file:path schema.index blocks in
+    let blocks = Statements.split ~semantics text in
+    let (index, statements) = apply ~semantics ~file:path schema.index blocks in
     let result =
-      { path; text; statements = Array.of_list statements; index; snapshot = schema.snapshot }
+      { path; text; statements = Array.of_list statements; index; snapshot = schema.snapshot;
+        semantics }
     in
     Hashtbl.replace cache.documents path { schema; result };
     result
@@ -379,6 +384,6 @@ let recheck result (stmt : Statements.t) =
   Array.to_seq result.statements
   |> Seq.take_while (fun statement -> snd statement.block.pos <= fst stmt.pos)
   |> Seq.iter (fun statement ->
-    ignore (check ~file:result.path statement.block));
-  check ~file:result.path stmt
+    ignore (check ~semantics:result.semantics ~file:result.path statement.block));
+  check ~semantics:result.semantics ~file:result.path stmt
 

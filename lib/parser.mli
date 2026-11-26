@@ -4,4 +4,4 @@ type parse_result = private {
 }
 [@@deriving json, jsonschema]
 
-val parse_stmt : string -> parse_result
+val parse_stmt : Dialect_semantics.t -> string -> parse_result

@@ -145,48 +145,23 @@ type scoped_field = {
   field_ctor: Sql.ctor;
 }
 
-module L = struct
-  open Type
-
-  let as_lang_type = function
-  | { t = Blob; nullability } -> type_name { t = Text; nullability }
-  | { t = StringLiteral _; nullability } -> type_name { t = Text; nullability }
-  | { t = FloatingLiteral _; nullability } -> type_name { t = Float; nullability }
-  | { t = Decimal _; nullability; } -> type_name { t = Decimal { precision = None; scale = None }; nullability } 
-  | { t = Int; _ }
-  | { t = Text; _ }
-  | { t = Float; _ }
-  | { t = Bool; _ }
-  | { t = Datetime; _ }
-  | { t = Union _; _ }
-  | { t = Json; _ }
-  | { t = Json_path; _ }
-  | { t = One_or_all; _ }
-  | { t = UInt64; _ }
-  | { t = Any; _ } as t -> type_name t
-  | { t = Row_field column; _ } -> uninstantiated_row_field column
-
-  let as_runtime_repr_name = function
-  | { t = Blob; _ }
-  | { t = Text; _ }
-  | { t = Any; _ }
-  | { t = Union _; _ }
-  | { t = Json_path; _ }
-  | { t = StringLiteral _; _ } -> "string"
-  | { t = Int; _ } -> "int64"
-  | { t = Float; _ }
-  | { t = FloatingLiteral _; _ } -> "float"
-  | { t = Bool; _ } -> "bool"
-  | { t = Datetime; _ }
-  | { t = Decimal _; _ } -> "float"
-  | { t = Json; _ } -> "json"
-  | { t = UInt64; _ } -> "uint64"
-  | { t = One_or_all; _ } -> "text"
-  | { t = Row_field column; _ } -> uninstantiated_row_field column
-
-
-  let as_api_type = as_lang_type
-end
+let codec_type_name representation ({ Type.t; _ } as domain) =
+  let runtime_name =
+    match t with
+    | Blob | Text | Any | Union _ | Json_path | StringLiteral _ -> "string"
+    | Int -> "int64"
+    | Float | FloatingLiteral _ | Datetime | Decimal _ -> "float"
+    | Bool -> "bool"
+    | Json -> "json"
+    | UInt64 -> "uint64"
+    | One_or_all -> "text"
+    | Row_field column -> Type.uninstantiated_row_field column
+    | Compound _ ->
+      fail "type %s is not supported by the OCaml generator yet (no codec for containers)" (Type.show domain)
+  in
+  match representation with
+  | `Traits -> Type.show_kind (Gen.trait_type_kind t)
+  | `Runtime -> runtime_name
 
 let codec_get_column, codec_set_param =
   let codec name meta =
@@ -220,11 +195,11 @@ let format_get_column ~row ~idx attr =
   in
   match resolve_codec codec_get_column attr.domain attr.meta with
   | Custom_codec getter ->
-    sprintf "%s%s (%s)" getter null_suffix (format_t_get_column (L.as_runtime_repr_name attr.domain))
+    sprintf "%s%s (%s)" getter null_suffix (format_t_get_column (codec_type_name `Runtime attr.domain))
   | Enum_codec m ->
     sprintf "%s.get_column%s %s %s" m null_suffix row idx
   | Builtin_codec t ->
-    format_t_get_column (L.as_lang_type t)
+    format_t_get_column (codec_type_name `Traits t)
 
 let relation_chosen name = sprintf "__sqlgg_source_parameter_%s" name
 let relation_module name = sprintf "Sqlgg_source_parameter_%s" name
@@ -242,8 +217,6 @@ let get_column (stmt : Query.t) index attr =
   match relation_provided stmt (Column index) (sprintf "get_%d" index) with
   | Some getter -> sprintf "(%s stmt %d)" getter index
   | None -> sprintf "(%s)" (format_get_column ~row:"stmt" ~idx:(string_of_int index) attr)
-
-module T = Translate(L)
 
 let schema_to_columns schema =
   List.filter_map (function
@@ -480,13 +453,13 @@ let emit_param_value ~meta typ pname =
   in
   match resolve_codec codec_set_param typ meta with
   | Custom_codec setter ->
-      let set = sprintf "T.set_param_%s p (%s %s);" (L.as_runtime_repr_name typ) setter pname in
+      let set = sprintf "T.set_param_%s p (%s %s);" (codec_type_name `Runtime typ) setter pname in
       if nullable then set_param_nullable ~bound:pname ~body:set else output "%s" set
   | Enum_codec m ->
       if nullable then set_param_nullable ~bound:"v" ~body:(m ^ ".set_param p v")
       else output "%s.set_param p %s;" m pname
   | Builtin_codec t ->
-      let ptype = L.as_api_type t in
+      let ptype = codec_type_name `Traits t in
       if nullable then set_param_nullable ~bound:"v" ~body:(sprintf "T.set_param_%s p v" ptype)
       else output "T.set_param_%s p %s;" ptype pname
 
@@ -717,13 +690,14 @@ let can_execute_unprepared (stmt : Query.t) =
   | _ :: _ -> false
 
 
-let as_literal_type t = match t.Type.t with Blob -> Sql.Type.type_name t | _ -> L.as_lang_type t
-
 let make_to_literal meta typ =
+  let as_literal_type t =
+    match t.Type.t with Blob -> Sql.Type.type_name t | _ -> codec_type_name `Traits t
+  in
   match resolve_codec codec_set_param typ meta with
   | Custom_codec setter ->
     let trait_type_name = match typ.Type.t with | Union _ -> "Text" | StringLiteral _ -> "Text" | _ -> as_literal_type typ in
-    sprintf "(fun v -> T.Types.%s.%s_to_literal (%s v))" trait_type_name (L.as_runtime_repr_name typ) setter
+    sprintf "(fun v -> T.Types.%s.%s_to_literal (%s v))" trait_type_name (codec_type_name `Runtime typ) setter
   | Enum_codec m -> sprintf "%s.to_literal" m
   | Builtin_codec t -> sprintf "T.Types.%s.to_literal" (as_literal_type t)
 
@@ -852,8 +826,8 @@ let postgresql_numbered = "__sqlgg_postgresql_numbered"
 let sql_representation (stmt : Query.t) =
   match stmt.source_parameters, !Gen.params_mode with
   | _ :: _, Some PostgreSQL -> Sql_pieces
-  | [], (Some (PostgreSQL | Named | Unnamed | Oracle) | None)
-  | _ :: _, (Some (Named | Unnamed | Oracle) | None) -> Sql_text
+  | [], Some PostgreSQL
+  | _, (Some (Named | Unnamed | Oracle | ClickHouse) | None) -> Sql_text
 
 let make_sql ?(representation = Sql_text) ~to_literal ~join_ctors l =
   let (text, empty, append) =
@@ -1124,7 +1098,7 @@ let emit_relation_module representation (source_parameter : Source_parameter.t) 
       "Enum_" ^ String.concat "__" (List.map spell ctors)
   in
   let sql_name (name : Sql.table_name) =
-    let mark = match !Dialect.selected with MySQL | TiDB -> '`' | SQLite | PostgreSQL -> '"' in
+    let mark = match (!Sqlgg_config.semantics).dialect with MySQL | TiDB | ClickHouse -> '`' | SQLite | PostgreSQL -> '"' in
     let ident s =
       let q = String.make 1 mark in
       q ^ String.concat (q ^ q) (String.split_on_char mark s) ^ q
@@ -1290,7 +1264,8 @@ let generate_enum_modules stmts =
   let get_enum typ = match typ.Sql.Type.t with 
     | Union { ctors; _ } -> Some ctors
     | Int | Text | Blob | Float | Bool | Json | UInt64
-    | Datetime | Decimal _ | FloatingLiteral _ | Any | StringLiteral  _ | Json_path | One_or_all | Row_field _ -> None
+    | Datetime | Decimal _ | FloatingLiteral _ | Any | StringLiteral  _ | Json_path | One_or_all | Row_field _
+    | Compound _ -> None
   in
 
   let enum_unless_codec codec typ meta =

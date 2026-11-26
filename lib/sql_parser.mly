@@ -18,9 +18,61 @@
     in
     List.filter_map param l, List.mem (`Limit,`Const 1) l
 
-  let call name parameters = fn name (Function.lookup name (List.length parameters)) parameters
+  let call ?over name parameters =
+    let argument_count = List.length parameters in
+    let signature =
+      match (Parser_state.semantics ()).dialect with
+      | MySQL | PostgreSQL | SQLite | TiDB -> Function.lookup name argument_count
+      | ClickHouse ->
+        match Clickhouse_function.resolve name argument_count with
+        | Ok signature -> signature
+        | Error Clickhouse_function.Unknown_name -> Function.lookup name argument_count
+        | Error Clickhouse_function.Invalid_arity ->
+          Prelude.fail "wrong number of arguments for ClickHouse function %S: %d" name argument_count
+    in
+    match over with
+    | Some _ when not (is_grouping signature) ->
+      Prelude.fail "Function %s is not an aggregate function" name
+    | Some _ | None -> fn ?over name signature parameters
+
+  let column_definition ~start name sql_kind extra =
+    let meta = List.concat @@ Parser_state.Stmt_metadata.find_all start in
+    let extra =
+      match (Parser_state.semantics ()).implicit_column_nullability with
+      | Sql_semantics.Implicit_column_nullability.Nullable -> extra
+      | Sql_semantics.Implicit_column_nullability.Strict ->
+        let has_explicit_nullability = List.exists (fun { value; _ } ->
+          let open Alter_action_attr in
+          match value with
+          | Syntax_constraint (Null | NotNull) -> true
+          | Syntax_constraint (PrimaryKey | Unique | Autoincrement | OnConflict _ | WithDefault | Composite _ | Clickhouse_column _)
+          | Default _ | Check _ | On_update | Generated | Comment _ | Collate _ -> false
+        ) extra in
+        if has_explicit_nullability then extra
+        else make_located ~value:(Alter_action_attr.Syntax_constraint NotNull) ~pos:name.pos :: extra
+    in
+    { Alter_action_attr.name = name; meta; kind = sql_kind; extra; }
+
+  let clickhouse_only construct =
+    match (Parser_state.semantics ()).dialect with
+    | ClickHouse -> ()
+    | MySQL | PostgreSQL | SQLite | TiDB -> Prelude.fail "%s is ClickHouse syntax" construct
+
+  let lambda_parameter = function
+    | Column { collated = { cname; tname = None; _ }; collation = None } -> cname
+    | (Column _ | Value _ | Param _ | Inparam _ | Choices _ | InChoice _ | Fun _ | SelectExpr _ | InTupleList _
+      | OptionActions _ | Case _ | Of_values _ | Lambda _) as parameter ->
+      Prelude.fail "lambda parameter must be an unqualified identifier, got %s" (expr_to_string parameter)
 
   let arith name ret e1 e2 = fn name (Arith (Source_type.depends ret)) [e1; e2]
+
+  let negation e = fn "not" Negation [e]
+
+  let typed_param p pos typ = Param (make_param ~id:{ p with pos } ~typ, Meta.empty ())
+
+  (* A ClickHouse cast yields exactly the target type, nullability included. *)
+  let clickhouse_cast target e = fn "cast" (F (Typ target, [Typ (depends Any)])) [e]
+
 %}
 
 %token <int> INTEGER
@@ -64,11 +116,20 @@
 %token JSON_ARRAYAGG
 %token NUM_DIV_OP NUM_EQ_OP NUM_CMP_OP PLUS MINUS NOT_DISTINCT_OP NUM_BIT_SHIFT NUM_BIT_OR NUM_BIT_AND
 %token TEXT_CMP_OP TEXT_DIST_OP
-%token JSON_EXTRACT_OP JSON_UNQUOTE_EXTRACT_OP
+%token JSON_EXTRACT_OP JSON_UNQUOTE_EXTRACT_OP LAMBDA_ARROW
 %token <Sql.int_size option> T_INTEGER
 %token T_TEXT T_TINYTEXT T_MEDIUMTEXT T_LONGTEXT T_CHAR T_VARCHAR T_VARCHAR2
 %token T_BLOB T_TINYBLOB T_MEDIUMBLOB T_LONGBLOB T_VARBINARY
 %token T_FLOAT T_DOUBLE T_BOOLEAN T_DATETIME T_UUID T_DECIMAL T_JSON
+(* ClickHouse type names keep their lexeme: outside a column type they are ordinary identifiers. *)
+%token <string * Sql.Type.kind> CLICKHOUSE_SCALAR
+%token <string> CLICKHOUSE_ARRAY CLICKHOUSE_MAP CLICKHOUSE_TUPLE CLICKHOUSE_NULLABLE CLICKHOUSE_LOWCARDINALITY
+%token <string> CLICKHOUSE_FIXED_STRING CLICKHOUSE_DATETIME CLICKHOUSE_DATETIME64 CLICKHOUSE_ENUM
+%token <string> CLICKHOUSE_AGGREGATE_FUNCTION CLICKHOUSE_SIMPLE_AGGREGATE_FUNCTION CLICKHOUSE_UNSUPPORTED
+%token <string * int option> CLICKHOUSE_DECIMAL
+%token PREWHERE FINAL LBRACKET RBRACKET SAMPLE SETTINGS FORMAT SEMI ANTI ASOF
+%token <string> MATERIALIZED ALIAS EPHEMERAL CODEC CLUSTER POPULATE ENGINE GRANULARITY PROJECTION SYNC
+%token <string> OPTIMIZE DEDUPLICATE
 
 (*
 %left COMMA_JOIN
@@ -77,7 +138,8 @@
 (* FIXME precedence of COMMA and JOIN *)
 
 %nonassoc LOWEST
-%nonassoc COLLATE KEY ON WITH NULL
+%right LAMBDA_ARROW
+%nonassoc COLLATE KEY ON WITH NULL ANY
 
 (* https://dev.mysql.com/doc/refman/8.0/en/operator-precedence.html *)
 
@@ -86,6 +148,7 @@
 %left AND
 %nonassoc NOT
 %nonassoc BETWEEN
+%nonassoc GLOBAL
 %nonassoc EQUAL NUM_EQ_OP NOT_DISTINCT_OP IS LIKE LIKE_OP IN
 %nonassoc NUM_CMP_OP TEXT_CMP_OP TEXT_DIST_OP
 %left NUM_BIT_OR
@@ -100,8 +163,12 @@
 (* Warning: the precedence level assigned to BINARY is never useful. *)
 (* %nonassoc BINARY COLLATE *)
 %nonassoc ESCAPE
+%nonassoc DOUBLECOLON LBRACKET
+%nonassoc JOIN_CONDITION_END
 
 %type <Sql.expr> expr
+%type <Sql.Type.t> clickhouse_type
+%type <Sql_semantics.Clickhouse_setting.value option> query_setting_literal
 
 %start <Sql.stmt> input
 
@@ -127,6 +194,21 @@ top_statement: s=statement { s }
              | TRUNCATE TABLE? name=table_name { Truncate name }
              | RECOVER TABLE name=table_name { RecoverTable name }
 
+on_cluster: ON CLUSTER either(ident, TEXT) { }
+
+materialized_view_storage: TO table_name | engine_clause | { }
+
+(* The storage engine decides how ClickHouse keeps rows, not what a query returns. *)
+engine_clause: ENGINE EQUAL? engine_spec table_storage_clause* { }
+engine_spec: engine_name | engine_name LPAREN separated_list(COMMA, engine_argument) RPAREN { }
+engine_name: ident | SET { }
+engine_argument: expr | DEFAULT { }
+table_storage_clause:
+  | ORDER BY expr | PARTITION BY expr | PRIMARY KEY expr | SAMPLE BY expr | TTL expr
+  | SETTINGS commas(assign) { }
+
+optimize_option: FINAL | DEDUPLICATE | PARTITION expr { }
+
 param: 
   | QSTN { { value=None; pos = ($startofs, $endofs) } }
   | PARAM  { $1 }
@@ -137,7 +219,7 @@ temporary: either(GLOBAL,LOCAL)? TEMPORARY { }
 assign: name=ident EQUAL e=expr { name, e }
 
 
-cte_item: | cte_name=located(ident) names=maybe_parenth(sequence(ident))? AS LPAREN stmt=select_stmt_plain RPAREN
+cte_item: | cte_name=located(ident) names=maybe_parenth(sequence(ident))? AS LPAREN stmt=select_stmt_plain(query_settings) RPAREN
             {
               let cols = Option.map (List.map (fun name -> make_attribute' name (depends Any) )) names in
               { cte_name; cols; stmt = CteInline stmt }
@@ -149,12 +231,14 @@ cte_item: | cte_name=located(ident) names=maybe_parenth(sequence(ident))? AS LPA
             }
 cte: is_recursive=cte_with cte_items=commas(cte_item) {{ cte_items; is_recursive }}
 
-statement: CREATE ioption(temporary) TABLE ioption(if_not_exists) name=located(table_name) target=table_definition
+statement: CREATE ioption(temporary) TABLE ioption(if_not_exists) name=located(table_name) ioption(on_cluster) target=table_definition
               {
                 Create (name, target)
               }
          | CREATE TABLE name=located(table_name) AS select=maybe_parenth(located(select_stmt))
          | CREATE or_replace? VIEW name=located(table_name) AS select=maybe_parenth(located(select_stmt))
+         | CREATE MATERIALIZED VIEW ioption(if_not_exists) name=located(table_name) ioption(on_cluster)
+           materialized_view_storage POPULATE? AS select=maybe_parenth(located(select_stmt))
               {
                 Create (name, Select select)
               }
@@ -162,7 +246,13 @@ statement: CREATE ioption(temporary) TABLE ioption(if_not_exists) name=located(t
               {
                 Alter { alter_table = name; alter_actions = [ `SetTiflashReplica (mode, spec) ]; alter_options = [] }
               }
-         | ALTER TABLE name=table_name actions=commas(alter_action_or_ignored)
+         | ALTER TABLE name=table_name ioption(on_cluster) UPDATE ss=commas(set_column) w=where
+              { clickhouse_only "ALTER TABLE UPDATE"; Update (name, ss, Some w, [], []) }
+         | ALTER TABLE name=table_name ioption(on_cluster) DELETE w=where
+              { clickhouse_only "ALTER TABLE DELETE"; Delete (name, Some w) }
+         | OPTIMIZE TABLE name=table_name ioption(on_cluster) optimize_option*
+              { Alter { alter_table = name; alter_actions = []; alter_options = [] } }
+         | ALTER TABLE name=table_name ioption(on_cluster) actions=commas(alter_action_or_ignored)
               {
                 let actions, options =
                   List.fold_right
@@ -176,7 +266,7 @@ statement: CREATE ioption(temporary) TABLE ioption(if_not_exists) name=located(t
                 Alter { alter_table = name; alter_actions = actions; alter_options = options }
               }
          | RENAME TABLE l=separated_nonempty_list(COMMA, separated_pair(table_name,TO,table_name)) { Rename l }
-         | DROP TABLE if_exists? name=table_name
+         | DROP TABLE if_exists? name=table_name ioption(on_cluster) ioption(SYNC)
               {
                 Drop name
               }
@@ -190,7 +280,7 @@ statement: CREATE ioption(temporary) TABLE ioption(if_not_exists) name=located(t
                 let ci_kind = if u then Sql.Unique_idx else Sql.Plain_idx in
                 CreateIndex { ci_name = name; ci_table = table; ci_cols = cols; ci_kind; ci_options = opts }
               }
-         | select_stmt { Select $1 }
+         | s=select_with_tail(query_output) { Select s }
          | insert_action_kind=insert_cmd target=table_name names=insert_columns VALUES values=commas(sequence(set_column_expr))? ss=located(conflict_clause)?
               {
                 Insert { insert_action_kind; target; action=`Values (names, values); on_conflict_clause=ss; }
@@ -274,7 +364,7 @@ routine_extra: LANGUAGE ident { }
 
 (* cf. ColId / unreserved_keyword in PostgreSQL's gram.y (TYPE_P is unreserved there too):
    https://github.com/postgres/postgres/blob/REL_18_0/src/backend/parser/gram.y#L17632 *)
-ident: x=IDENT | x=TYPE | x=EXTENSION | x=SCHEMA | x=VERSION
+common_ident: x=IDENT | x=TYPE | x=EXTENSION | x=SCHEMA | x=VERSION
      | x=TRUNCATE | x=RECOVER
      | x=DATABASE | x=EXCHANGE | x=REORGANIZE | x=MAXVALUE | x=LESS | x=THAN
      | x=FORCE | x=AUTO_RANDOM_BASE | x=AUTO_ID_CACHE | x=SHARD_ROW_ID_BITS | x=VISIBLE | x=INVISIBLE
@@ -282,6 +372,19 @@ ident: x=IDENT | x=TYPE | x=EXTENSION | x=SCHEMA | x=VERSION
      | x=TIFLASH | x=REPLICA | x=LOCATION | x=LABELS | x=HYPO
      | x=SEQUENCE | x=INCREMENT | x=START | x=MINVALUE | x=NOMINVALUE | x=NOMAXVALUE
      | x=CYCLE | x=NOCYCLE | x=RESTART | x=ENFORCED { x }
+
+ident: x=alias_ident | x=CLICKHOUSE_ARRAY { x }
+
+(* Without AS, the word after a source starts ARRAY JOIN rather than naming the source "array". *)
+alias_ident: x=common_ident
+     | x=CLICKHOUSE_MAP | x=CLICKHOUSE_TUPLE | x=CLICKHOUSE_NULLABLE
+     | x=CLICKHOUSE_LOWCARDINALITY | x=CLICKHOUSE_FIXED_STRING | x=CLICKHOUSE_DATETIME
+     | x=CLICKHOUSE_DATETIME64 | x=CLICKHOUSE_ENUM | x=CLICKHOUSE_AGGREGATE_FUNCTION
+     | x=CLICKHOUSE_SIMPLE_AGGREGATE_FUNCTION | x=CLICKHOUSE_UNSUPPORTED
+     | x=MATERIALIZED | x=ALIAS | x=EPHEMERAL | x=CODEC | x=CLUSTER | x=POPULATE | x=ENGINE
+     | x=GRANULARITY | x=SYNC | x=DEDUPLICATE { x }
+     | scalar=CLICKHOUSE_SCALAR { fst scalar }
+     | decimal=CLICKHOUSE_DECIMAL { fst decimal }
 
 table_ident: x=ident { x }
 qual_ident: x=ident { x }
@@ -302,10 +405,12 @@ table_definition: t=sequence_(column_def1) ignore_after(RPAREN)
                           (fun x { schema; constraints; indexes } -> match x with
                           | `Attr a -> { schema = a::schema; constraints; indexes }
                           | `Constraint c -> { schema; constraints = c::constraints; indexes }
-                          | `Index i -> { schema; constraints; indexes = i::indexes })
+                          | `Index i -> { schema; constraints; indexes = i::indexes }
+                          | `Storage_only -> { schema; constraints; indexes })
                           t { schema = []; constraints = []; indexes = [] })
                       }
                 | LIKE name=maybe_parenth(table_name) { Like name } (* mysql *)
+                | AS name=table_name engine_clause? { clickhouse_only "CREATE TABLE AS table"; Like name }
 
 (* ignoring everything after given token with a "lexer hack" (NB one look-ahead token) *)
 ignore_after(X): parser_state_ignore X IGNORED* parser_state_normal { }
@@ -316,21 +421,70 @@ parser_state_ident: { Parser_state.mode_ident () }
 
 cte_with: WITH { false } | WITH RECURSIVE { true }
 
-select_stmt: cte=cte? select_complete=select_stmt_plain
+%inline select_stmt: s=select_with_tail(query_settings) { s }
+
+select_with_tail(Tail): cte=cte? select_complete=select_stmt_plain(Tail)
               {
                 { select_complete; cte; }
               }
 
-select_stmt_plain: core=select_core other=list(pair(compound_op,select_core)) o=loption(order) lim=limit_t? select_row_locking=located(select_row_locking)?
+select_stmt_plain(Tail): core=select_core other=list(pair(compound_op,select_core)) o=loption(order)
+                         limits=limits select_row_locking=located(select_row_locking)? settings=Tail
               {
                 let core = { core with source_pos = Some ($startofs, $endofs) } in
-                { select = (core, other); order=o; limit=lim; select_row_locking; }
+                let limit_by, lim = limits in
+                { select = (core, other); order=o; limit_by; limit=lim; select_row_locking; settings; }
               }
 
-select_core: SELECT select_type? r=commas(column1) f=from?  w=where?  g=loption(group) h=having?
+limits: { None, None }
+      | l=limit_t { None, Some l }
+      | lb=limit_by l=limit_t? { Some lb, l }
+
+limit_by: per_group=limit_t BY by=expr_list { clickhouse_only "LIMIT BY"; { per_group; by } }
+
+query_settings: settings=loption(preceded(SETTINGS, commas(query_setting)))
+  { List.filter_map Fun.id settings }
+
+query_setting: name=ident EQUAL value=query_setting_literal
+  {
+    let open Sql_semantics.Clickhouse_setting in
+    match name_of_string name, value with
+    | None, _ -> None (* The SQL still carries server settings we don't model. *)
+    | Some name, Some value -> Some { name; value }
+    | Some _, None ->
+      Prelude.failed ~at:($startofs(value), $endofs(value)) "ClickHouse query setting %s requires 0, 1, true or false" name
+  }
+
+query_setting_literal:
+  | TRUE { Some Enabled }
+  | FALSE { Some Disabled }
+  | n=signed_int { Sql_semantics.Clickhouse_setting.value_of_string (string_of_int n) }
+  | s=TEXT
+    {
+      match String.lowercase_ascii s with
+      | "true" -> Some Enabled
+      | "false" -> Some Disabled
+      | s -> Sql_semantics.Clickhouse_setting.value_of_string s
+    }
+  | either(PLUS, MINUS)? FLOAT | NULL | DEFAULT { None }
+  | p=param { Prelude.failed ~at:p.pos "Parameters are not supported in ClickHouse SETTINGS" }
+
+query_output: before=query_settings after=loption(preceded(query_format, query_settings))
+  { before @ after }
+
+query_format: FORMAT output_format { }
+output_format: ident | NULL | VALUES { }
+
+select_core: SELECT select_type? r=commas(column1) f=from? pw=preceded(PREWHERE, expr)? w=where?
+             g=loption(group) h=having?
               {
+                let from, array_join =
+                  match f with
+                  | Some (from, array_join) -> Some from, array_join
+                  | None -> None, []
+                in
                 { source_pos = Some ($startofs, $endofs);
-                  columns=r; from=f; where=w; group=g; having=h; }
+                  columns=r; from; array_join; prewhere=pw; where=w; group=g; having=h; }
               }
 
 table_list: src=source joins=located(join_source)* { (src,joins) }
@@ -352,7 +506,22 @@ join_source: COMMA src=source c=join_cond { src, make_located ~value:Schema.Join
            | j=cond(located(outer_join))
            | j=cond(located(inner_join)) { j }
            | j=straight_cond(located(straight_join)) { j }
-join_cond: ON e=expr { On e }
+           | j=cond(located(clickhouse_join)) { j }
+           | GLOBAL j=cond(located(global_join)) { clickhouse_only "GLOBAL JOIN"; j }
+
+global_join: k=outer_join | k=inner_join | k=clickhouse_join { k }
+
+join_strictness: ANY | ALL | ASOF { clickhouse_only "ANY/ALL/ASOF JOIN" }
+join_side: LEFT { Schema.Join.Left } | RIGHT { Schema.Join.Right }
+         | FULL { Schema.Join.Full } | INNER { Schema.Join.Inner }
+(* Strictness picks which matches are kept; only SEMI changes nullability, since a semi-joined row always has a match. *)
+clickhouse_join:
+  | join_strictness { Schema.Join.Inner }
+  | k=join_side join_strictness | join_strictness k=join_side { k }
+  | join_side SEMI | SEMI join_side { Schema.Join.Inner }
+  | k=join_side ANTI | ANTI k=join_side { k }
+(* GLOBAL after an ON condition starts the next GLOBAL JOIN rather than a GLOBAL IN. *)
+join_cond: ON e=expr %prec JOIN_CONDITION_END { On e }
          | USING l=sequence(ident) { Using l }
          | %prec LOWEST { Default }
 
@@ -362,14 +531,18 @@ source1: table_name { `Table $1 }
        | LPAREN s=table_list RPAREN { `Nested s }
        | LPAREN s=values_stmt RPAREN { `ValueRows s }
 
-source: src=source1 alias=source_alias? {
+(* FINAL and SAMPLE change which rows ClickHouse reads, not the result type. *)
+source: src=source1 alias=source_alias? FINAL? sample? {
   ( src, 
     Option.map (fun (tbl, cols) -> 
       let column_aliases = Option.map (List.map (fun name -> make_attribute' name (depends Any) )) cols in
-      { table_name = { tbl with value = Sql.make_table_name tbl.value }; column_aliases }
+      { table_name = map_located (Sql.make_table_name ?db:None) tbl; column_aliases }
     ) alias
   )
 }
+
+sample: SAMPLE sample_ratio preceded(OFFSET, sample_ratio)? { }
+sample_ratio: INTEGER | FLOAT | INTEGER NUM_DIV_OP INTEGER { }
 
 insert_cmd:  INSERT DELAYED? OR? conflict_algo INTO { Insert_into }
            | INSERT INTO { Insert_into }
@@ -416,7 +589,19 @@ order_type:
           | DESC | ASC { `Fixed }
           | param { `Param $1 }
 
-from: FROM t=table_list { t }
+from: FROM src=source joins=from_joins
+  { let joins, arrays = joins in (src, joins), arrays }
+
+from_joins:
+  | { [], [] }
+  | join=located(join_source) rest=from_joins
+    { let joins, arrays = rest in join :: joins, arrays }
+  | first=array_join rest=array_join* { [], first :: rest }
+
+array_join: left=ioption(LEFT) CLICKHOUSE_ARRAY JOIN array_join_items=commas(array_join_item)
+  { { array_join_kind = (match left with None -> Inner_array_join | Some () -> Left_array_join); array_join_items } }
+array_join_item: joined_array=expr element_alias=source_alias_name? { { joined_array; element_alias } }
+
 where: WHERE e=expr { e }
 group: GROUP BY l=expr_list { l }
 having: HAVING e=expr { e }
@@ -432,7 +617,10 @@ column1_kind:
 maybe_as: AS? name=located(ident) { Some name }
         | { None }
 
-source_alias: AS? name=located(ident) names=sequence(ident)? { name, names }
+source_alias: name=source_alias_name names=sequence(ident)? { name, names }
+
+%inline source_alias_name: AS name=located(ident) { name }
+                         | name=located(alias_ident) { name }
 
 maybe_parenth(X): x=X | LPAREN x=X RPAREN { x }
 
@@ -539,7 +727,7 @@ ttl_option: TTL EQUAL col=ident PLUS INTERVAL n=INTEGER unit=INTERVAL_UNIT
               { `TtlSet (col, n, unit) }
           | TTL_ENABLE EQUAL v=TEXT { `TtlEnable v }
           | TTL_JOB_INTERVAL EQUAL v=TEXT { `TtlJobInterval v }
-index_or_key: INDEX | KEY { }
+%inline index_or_key: INDEX | KEY { }
 index_type:
   | index_or_key { Sql.Plain_idx }
   | UNIQUE index_or_key? { Sql.Unique_idx }
@@ -551,18 +739,42 @@ alter_pos: AFTER col=ident { `After col }
 drop_behavior: CASCADE | RESTRICT { }
 
 column_def: name=located(ident) sql_kind=located_sql_type? extra=column_def_extras
+  { column_definition ~start:$startpos.Lexing.pos_cnum name sql_kind extra }
+  | name=located(ident) t=located(clickhouse_type) extra=clickhouse_column_extras
   {
-    let rule_start_pos_cnum = $startpos.Lexing.pos_cnum in
-    let meta = List.concat @@ Parser_state.Stmt_metadata.find_all rule_start_pos_cnum in
-    { Alter_action_attr.name = name; meta; kind = sql_kind; extra }
+    let sql_kind = map_located (fun typ -> make_collated ~collated:(Source_type.Infer typ.Type.t) ()) t in
+    let extra =
+      if Type.is_nullable t.value
+      then { t with value = Alter_action_attr.Syntax_constraint Constraint.Null } :: extra
+      else extra
+    in
+    column_definition ~start:$startpos.Lexing.pos_cnum name (Some sql_kind) extra
   }
 
-inline_idx_kind:
+(* ClickHouse fixes the order of column modifiers, so an expression can never be followed by NULL or NOT. *)
+clickhouse_column_extras:
+  nullability=located(clickhouse_column_nullability)? value=located(clickhouse_column_value)?
+  comment=located(column_comment)? preceded(CODEC, sequence(codec))? preceded(TTL, expr)?
+  { List.filter_map Fun.id [nullability; value; comment] }
+
+clickhouse_column_nullability:
+  | NULL { Alter_action_attr.Syntax_constraint Null }
+  | NOT NULL { Alter_action_attr.Syntax_constraint NotNull }
+
+clickhouse_column_value:
+  | column_default(expr) { $1 }
+  | MATERIALIZED expr { Alter_action_attr.Syntax_constraint (Clickhouse_column Materialized) }
+  | ALIAS expr { Alter_action_attr.Syntax_constraint (Clickhouse_column Alias) }
+  | EPHEMERAL default_value? { Alter_action_attr.Syntax_constraint (Clickhouse_column Ephemeral) }
+
+%inline inline_idx_kind:
   | index_or_key           { Sql.Regular_idx }
   | FULLTEXT index_or_key? { Sql.Fulltext }
   | SPATIAL index_or_key?  { Sql.Spatial }
 
 column_def1: c=column_def { `Attr c }
+           | INDEX ident clickhouse_index_expr TYPE engine_spec GRANULARITY INTEGER { `Storage_only }
+           | PROJECTION ident LPAREN select_stmt RPAREN { `Storage_only }
            | pair(CONSTRAINT,ident?)? l=table_constraint_1 { `Constraint l }
            | kind=inline_idx_kind t=table_index
                {
@@ -580,7 +792,7 @@ index_option: IDENT { None }
             | visibility=index_visibility { Some (Index_visibility visibility) }
             | COMMENT comment=TEXT { Some (Index_comment comment) }
 
-table_index: name=ident? l=sequence(key_part) opts=index_options { (name, l, opts) }
+table_index: name=ioption(ident) l=sequence(key_part) opts=index_options { (name, l, opts) }
 
 (* FIXME check columns *)
 table_constraint_1:
@@ -648,18 +860,21 @@ column_def_extra: PRIMARY? KEY { Some (Alter_action_attr.Syntax_constraint Prima
                 | UNIQUE %prec LOWEST
                 | UNIQUE KEY { Some (Alter_action_attr.Syntax_constraint Unique) }
                 | AUTOINCREMENT { Some (Alter_action_attr.Syntax_constraint Autoincrement) }
-                | DEFAULT def=default_value {
-                    let pos = ($startofs(def), $endofs(def)) in
-                    Some (Alter_action_attr.Default {
-                      expr = make_located ~value:def ~pos;
-                      sql = Parser_state.extract_source pos;
-                    })
-                  }
+                | def=column_default(default_value) { Some def }
                 | on_conflict { None }
                 | ON UPDATE datetime_value { Some Alter_action_attr.On_update }
                 | COLLATE c=ident { Some (Alter_action_attr.Collate c) }
-                | COMMENT comment=TEXT { Some (Alter_action_attr.Comment comment) }
+                | comment=column_comment { Some comment }
                 | pair(GENERATED,ALWAYS)? AS LPAREN expr RPAREN either(VIRTUAL,STORED)? { Some Alter_action_attr.Generated } (* FIXME params and typing ignored *)
+
+%inline column_default(X): DEFAULT def=located(X)
+  { Alter_action_attr.Default { expr = def; sql = Parser_state.extract_source def.pos } }
+
+%inline column_comment: COMMENT comment=TEXT { Alter_action_attr.Comment comment }
+
+codec: ident loption(sequence(INTEGER)) | NONE { }
+
+clickhouse_index_expr: attr_name | func_name LPAREN func_params RPAREN | sequence(key_part) { }
 
 default_value: e=single_literal_value
              | e=datetime_value { e } (* sub expr ? *)
@@ -676,10 +891,13 @@ set_column_expr:
 anyall: ANY | SOME { `Any }
       | ALL { `All }
 
-mnot(X): NOT x = X | x = X { x }
+(* After a comparison, ANY is the quantifier rather than the ClickHouse any() aggregate. *)
+quantifier: %prec LOWEST { None } | q=anyall { Some q }
 
-attr_name: cname=ident { { cname; tname=None; cpos = ($startofs, $endofs) } }
-         | table=qualifier DOT cname=ident { {cname; tname=Some table; cpos = ($startofs, $endofs) } } (* FIXME database identifier *)
+mnot(X): NOT X { negation } | X { Fun.id }
+
+attr_name: table=ioption(terminated(qualifier,DOT)) cname=ident
+  { make_col_name ?tname:table ~cpos:($symbolstartpos.Lexing.pos_cnum, $endofs) cname }
 
 is_not: %prec LOWEST { } | NOT %prec LOWEST { }
 distinct_from: { } | DISTINCT FROM { }
@@ -692,7 +910,7 @@ operators(E):
     | e1=E NUM_DIV_OP e2=E %prec PLUS { arith "num_div" Float e1 e2 }
     | e1=E TEXT_DIST_OP e2=E { arith "text_dist" Float e1 e2 }
     | e1=E DIV e2=E %prec PLUS { arith "div" Int e1 e2 }
-    | e1=E op=comparison_op q=anyall? e2=E %prec EQUAL
+    | e1=E op=comparison_op q=quantifier e2=E %prec EQUAL
       { let kind = Stdlib.Option.fold
           ~none:(Comparison op)
           ~some:(fun quantifier -> Quantified_comparison { op; quantifier })
@@ -720,15 +938,18 @@ b_expr_:
       e=c_expr | e=operators(b_expr) { e }
 
 expr_:
-      e=c_expr | e=operators(expr) { e }
+      e=c_expr %prec LOWEST { e }
+    | e=operators(expr) { e }
+    | parameters=tuple_expr LAMBDA_ARROW body=expr
+      { Lambda { lambda_params = List.map lambda_parameter parameters; lambda_body = body } }
     | e1=expr AND e2=expr { fn "boolean_bin_op" (Logical And) [e1;e2] }
     | e1=expr XOR e2=expr { fn "boolean_bin_op" (Logical Xor) [e1;e2] }
     | e1=expr OR e2=expr { fn "boolean_bin_op" (Logical Or) [e1;e2] }
-    | NOT e=expr %prec NOT { fn "not" Negation [e] }
-    | e1=expr mnot(like) e2=expr %prec LIKE { fn "like" Like [e1;e2] }
-    | e1=expr mnot(like) e2=expr ESCAPE esc=expr { fn "like_escape" Like_escape [fn "like" Like [e1;e2]; esc] }
-    | e1=expr mnot(IN) l=sequence(expr) { fn "in" Membership (e1::l) }
-    | e1=expr mnot(IN) LPAREN select=select_stmt RPAREN { fn "in_select" Membership [e1; SelectExpr (select, `AsValue)] }
+    | NOT e=expr %prec NOT { negation e }
+    | e1=expr negate=mnot(like) e2=expr %prec LIKE { negate (fn "like" Like [e1;e2]) }
+    | e1=expr negate=mnot(like) e2=expr ESCAPE esc=expr { negate (fn "like_escape" Like_escape [fn "like" Like [e1;e2]; esc]) }
+    | e1=expr negate=membership l=sequence(expr) { negate (fn "in" Membership (e1::l)) }
+    | e1=expr negate=membership LPAREN select=select_stmt RPAREN { negate (fn "in_select" Membership [e1; SelectExpr (select, `AsValue)]) }
     | e1=expr IN table=table_name { Tables.check table; e1 }
     | e1=expr k=in_or_not_in p=param
       {
@@ -736,24 +957,33 @@ expr_:
         let e = fn "in_param" Membership [e1; arg] in
         InChoice (make_located ~value:p.value ~pos:($startofs, $endofs), k, e )
       }
-    | LPAREN e=expr COMMA es=commas(expr) RPAREN k=in_or_not_in p=param
+    | exprs=tuple_expr k=in_or_not_in p=param
       {
-        InTupleList(make_located ~value:{ exprs = e :: es; param_id = p; kind_in_tuple_list = k; } ~pos:($startofs, $endofs))
+        InTupleList(make_located ~value:{ exprs; param_id = p; kind_in_tuple_list = k; } ~pos:($startofs, $endofs))
       }
+    | t=tuple_expr negate=membership l=sequence(expr) { negate (fn "in" Membership (call "tuple" t :: l)) }
+    | t=tuple_expr negate=membership LPAREN select=select_stmt RPAREN
+      { negate (fn "in_select" Membership [call "tuple" t; SelectExpr (select, `AsValue)]) }
     | e=expr IS NOT NULL { fn "is_not_null" (Comparison Is_not_null) [e] }
     | e=expr IS NULL { fn "is_null" (Comparison Is_null) [e] }
     | e1=expr IS is_not distinct_from e2=expr %prec IS { fn "is_distinct" (Comparison Not_distinct_op) [e1;e2] }
-    | e=expr mnot(BETWEEN) a=b_expr AND b=expr { fn "between" Range [e;a;b] }
+    | e=expr negate=mnot(BETWEEN) a=b_expr AND b=expr { negate (fn "between" Range [e;a;b]) }
 
 c_expr_:
       MOD LPAREN e1=expr COMMA e2=expr RPAREN { arith "mod" Any e1 e2 } (* mysql special *)
     | LPAREN e=expr RPAREN { e }
+    | a=attr_name LAMBDA_ARROW body=expr
+      { Lambda { lambda_params = [lambda_parameter (column a)]; lambda_body = body } }
     | a=attr_name c=collate? { column ?collation:c a }
     | VALUES LPAREN n=ident RPAREN { Of_values n }
     | v=literal_value | v=datetime_value { v }
     | INTERVAL_UNIT { Value (make_collated ~collated:(strict Datetime) ()) }
     | LPAREN select=select_stmt RPAREN { SelectExpr (select, `AsValue) }
-    | p=param t=preceded(DOUBLECOLON, manual_type)? { Param (make_param ~id:{ p with pos=($startofs, $endofs) } ~typ:(Stdlib.Option.value ~default:(Source_type.depends Any) t), Meta.empty())  }
+    | p=param %prec LOWEST { typed_param p ($startofs, $endofs) (Source_type.depends Any) }
+    | p=param DOUBLECOLON t=manual_type { typed_param p ($startofs, $endofs) t }
+    | p=param DOUBLECOLON t=clickhouse_type
+      { typed_param p ($startofs, $endofs) (Source_type.nullability t.nullability t.t) }
+    | e=c_expr DOUBLECOLON t=clickhouse_type { clickhouse_cast t e }
     | LCURLY e=expr RCURLY QSTN { OptionActions ({ choice=e; pos=(($startofs, $endofs), ($startofs + 1, $endofs - 2)); kind = BoolChoices}) }
     | p=param parser_state_ident LCURLY l=choices c2=RCURLY { let { value; pos=(p1,_p2) } = p in Choices ({ value; pos = (p1,c2+1)},l) }
     | SUBSTRING LPAREN s=expr FROM p=expr FOR n=expr RPAREN
@@ -772,7 +1002,13 @@ c_expr_:
     | JSON_ARRAYAGG LPAREN p=func_params order=loption(order) limit_t? RPAREN
       { fn "json_arrayagg" (Agg (With_order { with_order_kind = Json_arrayagg; order })) p }
     | CAST LPAREN e=expr AS f=cast_as RPAREN { f e }
-    | f=func_name LPAREN p=func_params RPAREN { call f.tn p }
+    | f=callable_name LPAREN p=func_params RPAREN over=preceded(OVER, window_spec)?
+      { call ?over f p }
+    | f=func_name LPAREN func_params RPAREN LPAREN p=func_params RPAREN
+      { clickhouse_only "parametric aggregate"; call f.tn p }
+    | LBRACKET p=separated_list(COMMA, expr) RBRACKET { call "array" p }
+    | t=tuple_expr %prec LOWEST { call "tuple" t }
+    | e=c_expr LBRACKET index=expr RBRACKET { fn "element" Element_access [e; index] }
     | EXISTS LPAREN select=select_stmt RPAREN { fn "exists" (F (Typ (strict Bool), [Typ (depends Any)])) [SelectExpr (select,`Exists)] }
     | CASE initial_expr=expr? branches_list=nonempty_list(case_branch) else_expr=preceded(ELSE,expr)? END
       {
@@ -786,8 +1022,11 @@ c_expr_:
       }
     | IF LPAREN e1=expr COMMA e2=expr COMMA e3=expr RPAREN { fn "if" (F (Var 0, [Typ (depends Bool); Var 0; Var 0])) [e1;e2;e3] }
     | w=window_function OVER spec=window_spec { w spec }
-    | f=func_name LPAREN p=func_params RPAREN OVER w=window_spec
-        { fn ~over:w f.tn (Function.lookup_agg f.tn (List.length p)) p }
+
+%inline callable_name:
+  | f=func_name { f.tn }
+  | ANY { "any" }
+
 values_stmt1: 
   | VALUES expr_list=commas(preceded(ROW, delimited(LPAREN, expr_list, RPAREN))) { RowExprList expr_list }
   | VALUES id=PARAM DOUBLECOLON types=sequence(manual_type) { RowParam { id={ id with pos=($startofs, $endofs) } ; types; values_start_pos = $startofs  } }
@@ -834,6 +1073,14 @@ window_spec: LPAREN partition? o=order? f=frame? RPAREN (* TODO order parameters
 partition: PARTITION BY e=expr_list { make_partition_by e} (* TODO check no params *)
 
 in_or_not_in: IN { `In } | NOT IN { `NotIn }
+            | GLOBAL IN { clickhouse_only "GLOBAL IN"; `In } | GLOBAL NOT IN { clickhouse_only "GLOBAL IN"; `NotIn }
+
+membership: k=in_or_not_in
+  { match k with
+    | `In -> Fun.id
+    | `NotIn -> negation }
+
+tuple_expr: LPAREN e=expr COMMA l=commas(expr) RPAREN { e :: l }
 case_branch: WHEN w=expr THEN t=expr
              { { Sql.when_ = w; Sql.then_ = t } }
 like: LIKE | LIKE_OP { }
@@ -942,7 +1189,49 @@ sql_type_flavor_plain:
   | NATIONAL? f=text_plain charset?                     { Source_type.Text f }
   | t=expr_sql_type_flavor { Source_type.Infer t }
   | ENUM ctors=sequence(TEXT) charset? { Source_type.Infer (make_enum_kind ctors) }
-  | name=ident { Source_type.Infer (User_types.get name) }
+  | name=common_ident { Source_type.Infer (User_types.get name) }
+
+(* Nullable and LowCardinality wrap only scalar types; containers carry nullability in their elements. *)
+clickhouse_type:
+  | t=clickhouse_scalar { t }
+  | CLICKHOUSE_LOWCARDINALITY LPAREN t=clickhouse_scalar RPAREN { t }
+  | CLICKHOUSE_ARRAY LPAREN element=clickhouse_type RPAREN
+    { strict (Compound (Array element)) }
+  | CLICKHOUSE_MAP LPAREN key=clickhouse_type COMMA value=clickhouse_type RPAREN
+    { strict (Compound (Map (key, value))) }
+  | CLICKHOUSE_TUPLE elements=sequence(clickhouse_type)
+    { strict (Compound (Tuple elements)) }
+  | CLICKHOUSE_SIMPLE_AGGREGATE_FUNCTION LPAREN clickhouse_aggregate_name COMMA t=clickhouse_type RPAREN { t }
+  | CLICKHOUSE_AGGREGATE_FUNCTION LPAREN clickhouse_aggregate_name
+    option(sequence(either(INTEGER, FLOAT))) loption(preceded(COMMA, commas(clickhouse_type))) RPAREN
+    { strict Type.Blob }
+
+clickhouse_aggregate_name: ident | ANY { }
+
+clickhouse_scalar:
+  | kind=clickhouse_scalar_type { strict kind }
+  | CLICKHOUSE_NULLABLE LPAREN kind=clickhouse_scalar_type RPAREN { nullable kind }
+
+clickhouse_scalar_type:
+  | scalar=CLICKHOUSE_SCALAR { snd scalar }
+  | CLICKHOUSE_FIXED_STRING LPAREN INTEGER RPAREN { Type.Text }
+  | CLICKHOUSE_DATETIME option(delimited(LPAREN, TEXT, RPAREN)) { Type.Datetime }
+  | name=CLICKHOUSE_UNSUPPORTED LPAREN? { Prelude.fail "ClickHouse type %s is not supported" name }
+  | CLICKHOUSE_DATETIME64
+    option(delimited(LPAREN, pair(INTEGER, option(preceded(COMMA, TEXT))), RPAREN))
+    { Type.Datetime }
+  | decimal=CLICKHOUSE_DECIMAL parameters=sequence(INTEGER)
+    {
+      match snd decimal, parameters with
+      | None, [precision; scale] -> Type.Decimal { precision = Some precision; scale = Some scale }
+      | Some precision, [scale] -> Type.Decimal { precision = Some precision; scale = Some scale }
+      | None, _ -> failwith "ClickHouse Decimal requires precision and scale"
+      | Some _, _ -> failwith "ClickHouse Decimal32/64/128/256 requires a scale"
+    }
+  | CLICKHOUSE_ENUM ctors=sequence(clickhouse_enum_ctor) { Type.make_enum_kind ctors }
+
+clickhouse_enum_ctor:
+  | name=TEXT EQUAL option(MINUS) INTEGER { name }
 
 type_args: LPAREN INTEGER RPAREN UNSIGNED? | LPAREN INTEGER COMMA INTEGER RPAREN { }
 
@@ -951,6 +1240,7 @@ text: CHARACTER { }
 
 cast_as:
     | t=cast_sql_type { (fun e -> fn "cast" (Ret (Source_type.depends t)) [e]) }
+    | t=clickhouse_type { clickhouse_cast t }
     | UNSIGNED { (fun e -> fn "cast_unsigned" (Ret (Source_type.depends UInt64)) [e]) }
     | SIGNED { (fun e -> fn "cast_signed" (Ret (Source_type.depends Int)) [e]) }
 
@@ -1027,28 +1317,19 @@ compound_op:
   | EXCEPT { `Except }
   | INTERSECT { `Intersect }
 
-(* manual_type returns Source_type.t for parameter type annotations *)
-manual_type:
-    | f=text_plain           { { Source_type.t = Text f; nullability = Type.Strict } }
-    | f=text_var             { { Source_type.t = Text f; nullability = Type.Strict } }
-    | T_JSON                 { Source_type.strict Json }
-    | f=blob_plain           { { Source_type.t = Blob f; nullability = Type.Strict } }
-    | T_VARBINARY n=int_arg? { { Source_type.t = Blob (Varbinary n); nullability = Type.Strict } }
-    | t=int_type             { { Source_type.t; nullability = Type.Strict } }
-    | T_FLOAT                { { Source_type.t = Float Single; nullability = Type.Strict } }
-    | T_DOUBLE               { { Source_type.t = Float Double; nullability = Type.Strict } }
-    | T_BOOLEAN              { Source_type.strict Bool }
-    | T_DATETIME             { Source_type.strict Datetime }
-    | f=text_plain NULL           { { Source_type.t = Text f; nullability = Type.Nullable } }
-    | f=text_var NULL             { { Source_type.t = Text f; nullability = Type.Nullable } }
-    | T_JSON NULL                 { Source_type.nullable Json }
-    | f=blob_plain NULL           { { Source_type.t = Blob f; nullability = Type.Nullable } }
-    | T_VARBINARY n=int_arg? NULL { { Source_type.t = Blob (Varbinary n); nullability = Type.Nullable } }
-    | t=int_type NULL        { { Source_type.t; nullability = Type.Nullable } }
-    | T_FLOAT NULL           { { Source_type.t = Float Single; nullability = Type.Nullable } }
-    | T_DOUBLE NULL          { { Source_type.t = Float Double; nullability = Type.Nullable } }
-    | T_BOOLEAN NULL         { Source_type.nullable Bool }
-    | T_DATETIME NULL        { Source_type.nullable Datetime }
+manual_type: t=manual_type_kind marker=option(NULL)
+  { { Source_type.t; nullability = match marker with None -> Type.Strict | Some () -> Type.Nullable } }
+
+%inline manual_type_kind:
+  | f=text_plain | f=text_var { Source_type.Text f }
+  | f=blob_plain { Source_type.Blob f }
+  | T_VARBINARY n=int_arg? { Source_type.Blob (Varbinary n) }
+  | t=int_type { t }
+  | T_FLOAT { Source_type.Float Single }
+  | T_DOUBLE { Source_type.Float Double }
+  | T_JSON { Source_type.Infer Json }
+  | T_BOOLEAN { Source_type.Infer Bool }
+  | T_DATETIME { Source_type.Infer Datetime }
 
 algorithm:
  | DEFAULT { Algorithm_default }

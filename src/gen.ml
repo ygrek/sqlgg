@@ -26,8 +26,15 @@ let is_attr_nullable (attr : Sql.attr) = Sql.Type.is_nullable attr.domain
 
 type value = { vname : string; vtyp : string; nullable : bool }
 
+let trait_type_kind : Sql.Type.kind -> Sql.Type.kind = function
+  | Blob | StringLiteral _ -> Text
+  | FloatingLiteral _ -> Float
+  | Decimal _ -> Decimal { precision = None; scale = None }
+  | Row_field column -> Sql.Type.uninstantiated_row_field column
+  | (Int | UInt64 | Text | Float | Bool | Datetime | Union _ | Json_path | One_or_all
+    | Json | Any | Compound _) as kind -> kind
+
 module type LangTypes = sig
-  val as_api_type : Sql.Type.t -> string
   val as_lang_type : Sql.Type.t -> string
 end
 
@@ -41,7 +48,7 @@ let rec find_param_ids l =
       | SharedVarsGroup (vars, _) -> find_param_ids vars
       | TupleList (id, _) -> [ id ]
       | DynamicSelect (id, _) -> [ id ]
-      | SourceParameter name -> [ { name with value = Some name.value } ]
+      | SourceParameter name -> [ Sql.map_located Stdlib.Option.some name ]
       | DynamicSelectJoin _ -> [])
     l
 
@@ -66,8 +73,6 @@ let rec inparams_only l =
     l
 
 module Translate (T : LangTypes) = struct
-  let show_param_type p = T.as_api_type p.Sql.typ
-
   let schema_to_values list =
     List.mapi
       (fun i attr ->
@@ -105,6 +110,7 @@ let params_mode_of_string s =
 let dialect_params_mode = function
   | Dialect.MySQL | Dialect.TiDB | Dialect.SQLite -> Sql_template.Unnamed
   | Dialect.PostgreSQL -> Sql_template.PostgreSQL
+  | Dialect.ClickHouse -> Sql_template.ClickHouse
 
 let resolve_params_mode ~dialect = function
   | Disabled -> None
@@ -177,6 +183,19 @@ let capture f =
     indentation := previous_indentation);
   Buffer.contents buffer
 
+exception Unsupported_type of Sql.Type.t
+
+exception Unsupported_query_type of {
+  generator : string;
+  query : Query.named;
+  domain : Sql.Type.t;
+}
+
+let with_type_error_context ~generator generate index (query : Query.named) =
+  match generate index query with
+  | exception Unsupported_type domain -> raise (Unsupported_query_type { generator; query; domain })
+  | value -> value
+
 let print_indent () = emit (make_indent ())
 let indent s = print_indent (); emit s
 let indent_endline s = emit_line (make_indent () ^ String.trim s)
@@ -192,6 +211,49 @@ let spell index ({ param; original } : Sql_template.bind) =
   | Some Unnamed -> "?"
   | Some Oracle -> ":" ^ show_param_name param index
   | Some PostgreSQL -> "$" ^ string_of_int (index + 1)
+  | Some ClickHouse ->
+    let rec clickhouse_type { Sql.Type.t; nullability } =
+      let base =
+        match t with
+        | Int -> "Int64"
+        | UInt64 -> "UInt64"
+        | Float | FloatingLiteral _ -> "Float64"
+        | Bool -> "Bool"
+        | Datetime -> "DateTime"
+        | Decimal { precision; scale } ->
+          sprintf "Decimal(%d, %d)" (Option.default 10 precision) (Option.default 0 scale)
+        | Text | Blob | Json | Union _ | StringLiteral _ | Json_path | One_or_all | Any ->
+          "String"
+        | Compound ((Array _ | Map _ | Tuple _) as compound) ->
+          Sql.Type.Compound.show clickhouse_type compound
+        | Compound (Fun _) as kind -> fail "a parameter cannot have type %s" (Sql.Type.show_kind kind)
+        | Row_field column -> Sql.Type.uninstantiated_row_field column
+      in
+      match nullability with
+      | Nullable -> sprintf "Nullable(%s)" base
+      | Strict | Depends | Nullable_as _ -> base
+    in
+    let placeholder_type =
+      (* The binding span already includes any parsed annotation. Keep native
+         type spelling (including precision and wrappers) at the SQL boundary. *)
+      let explicit =
+        let open Sql_tokens in
+        let input = Lexing.from_string original in
+        let next () = Sql_lexer.ruleMain ClickHouse input in
+        match next () with
+        | (PARAM _ | QSTN) when next () = DOUBLECOLON ->
+          ignore (next ());
+          let start = Lexing.lexeme_start input in
+          begin match Sql_lexer.clickhouse_type_keyword (Lexing.lexeme input) with
+          | Some _ when next () <> NULL ->
+            Some (String.slice ~first:start original)
+          | Some _ | None -> None
+          end
+        | _ -> None
+      in
+      match explicit with Some annotation -> annotation | None -> clickhouse_type param.typ
+    in
+    sprintf "{%s:%s}" (show_param_name param index) placeholder_type
 
 let get_sql (q : Query.named) = Sql_template.fill ~spell q.template
 

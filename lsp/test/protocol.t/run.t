@@ -19,3 +19,9 @@ Hover works over the protocol boundary:
 Documents without a sqlgg.json project are ignored:
 
   $ ../protocol.exe ../../lsp_main.exe no-project
+
+Invalid project settings produce a configuration diagnostic and disable IDE requests:
+
+  $ mkdir invalid-config
+  $ printf '%s\n' '{"dialect":"clickhouse,join_use_nulls=2"}' > invalid-config/sqlgg.json
+  $ ../protocol.exe ../../lsp_main.exe invalid-project
