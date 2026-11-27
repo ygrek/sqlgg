@@ -101,6 +101,18 @@ Multiple files are processed in argument order into one compact document:
   {"statements":[{"sql":"SELECT * FROM t WHERE id = @id","props":[],"resolution":["Invalid",{"diagnostics":[{"message":"sqlgg extension not allowed: query parameter (@name / ?)","location":["Span",[27,30]]}]}]},{"sql":"SELECT id FROM t WHERE id = 1","props":[],"resolution":["Parsed",{"stmt":["Select",{"select_complete":{"select":[{"source_pos":[0,29],"columns":[{"value":["Expr",{"value":["Column",{"collated":{"cname":"id","tname":null,"cpos":[7,9]},"collation":null}],"pos":[7,9]},null],"pos":[7,9]}],"from":[[["Table",{"db":null,"tn":"t"}],null],[]],"where":["Fun",{"fn_name":"comparison","kind":["Comparison","Comp_equal"],"parameters":[["Column",{"collated":{"cname":"id","tname":null,"cpos":[23,25]},"collation":null}],["Value",{"collated":{"t":"Int","nullability":"Strict"},"collation":null}]],"over":null,"fn_pos":[23,29]}],"group":[],"having":null},[]],"order":[],"limit":null,"select_row_locking":null},"cte":null}],"dialect_features":[]}]}]}
   [1]
 
+A relation slot is a sqlgg extension; analysed, it lists the relations that fit:
+
+  $ sqlgg ir -plain-sql - <<'SQL'
+  > SELECT COUNT(1) FROM @source AS s;
+  > SQL
+  {"statements":[{"sql":"SELECT COUNT(1) FROM @source AS s","props":[],"resolution":["Invalid",{"diagnostics":[{"message":"sqlgg extension not allowed: relation slot (FROM @name)","location":["Span",[21,28]]}]}]}]}
+  [1]
+  $ sqlgg ir -schema schema.sql - <<'SQL' | grep -o '"relation_slots":\[{"name":"source","instances":\[{"candidate":{"origin":\["Table",\[{"db":null,"tn":"[a-z]*"}'
+  > SELECT COUNT(1) FROM @source AS s;
+  > SQL
+  "relation_slots":[{"name":"source","instances":[{"candidate":{"origin":["Table",[{"db":null,"tn":"users"}
+
 --json-schema prints the generated Draft 2020-12 schema:
 
   $ sqlgg ir -json-schema > schema.json

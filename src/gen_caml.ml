@@ -243,7 +243,7 @@ let emit_row_binder name emit_body =
   output "in";
   name
 
-let output_schema_binder_labeled _ schema =
+let output_schema_binder_labeled ~get_column _ schema =
   let attrs = schema_to_attrs schema in
   let args = idents_of_attrs ~prefix:"r" attrs in
   let values = List.mapi get_column attrs in
@@ -251,7 +251,7 @@ let output_schema_binder_labeled _ schema =
     output "callback";
     indented (fun () -> List.iter2 (fun arg value -> output "%s" (format_labeled_param arg value)) args values))
 
-let output_select1_cb _ schema =
+let output_select1_cb ~get_column _ schema =
   let attrs = schema_to_attrs schema in
   emit_row_binder "get_row" (fun () ->
     List.mapi get_column attrs |> String.concat ", " |> indent_endline)
@@ -434,7 +434,7 @@ let match_variant_pattern i name args ~is_poly =
             if List.mem s seen_names
             then ((seen_wildcards, seen_names, false), None)
             else ((seen_wildcards, s :: seen_names, false), Some s)
-        | DynamicSelectJoin _ ->
+        | DynamicSelectJoin _ | RelationSlot _ ->
           ((seen_wildcards, seen_names, all_wc), None)
       ) ([], [], true) arg_list
     in
@@ -480,7 +480,7 @@ let classify_var = function
   | Single (p, meta) -> Bound_param (p, meta)
   | TupleList (p, Where_in _) -> Where_in_group (p, [])
   | TupleList _ -> Substituted
-  | SingleIn _ | DynamicSelect _ | DynamicSelectJoin _ -> No_params
+  | SingleIn _ | DynamicSelect _ | DynamicSelectJoin _ | RelationSlot _ -> No_params
   | ChoiceIn { param; vars; _ } -> Where_in_group (param, vars)
   | OptionActionChoice (id, vars, _, _) -> Option_group (id, vars)
   | Choice (id, ctors) -> Choice_group (id, ctors)
@@ -503,7 +503,7 @@ let set_var ~leaf index var =
     | Single ({ id; _ }, _) | SingleIn ({ id; _ }, _) | TupleList (id, _)
     | ChoiceIn { param = id; _ } | OptionActionChoice (id, _, _, _)
     | Choice (id, _) | DynamicSelect (id, _) -> Some id
-    | DynamicSelectJoin _ | SharedVarsGroup _ -> None
+    | DynamicSelectJoin _ | SharedVarsGroup _ | RelationSlot _ -> None
   in
   let option_payload_names vars =
     let (_, payload_names) =
@@ -729,7 +729,8 @@ let guard_empty_insertion sql_pieces ~empty body =
       (function
         | `SubstTuple (id, Insertion _) -> Some (resolve_tuple_label id)
         | `SubstTuple (_, (Where_in _ | ValueRows _))
-        | `Text _ | `Choice _ | `Optional _ | `DynamicSelect _ | `DynamicIn _ | `SubstIn _ | `Cond _ -> None)
+        | `Text _ | `Choice _ | `Optional _ | `DynamicSelect _ | `DynamicIn _ | `SubstIn _ | `Cond _
+        | `Relation _ -> None)
       sql_pieces
   with
   | None -> body
@@ -744,7 +745,7 @@ let join_ctors_of_vars vars =
   let joins = List.filter_map (function
     | Sql.DynamicSelectJoin { pos; source; _ } -> Some (fst pos, source)
     | Sql.Single _ | SingleIn _ | ChoiceIn _ | Choice _ | DynamicSelect _
-    | TupleList _ | OptionActionChoice _ | SharedVarsGroup _ -> None) vars
+    | TupleList _ | OptionActionChoice _ | SharedVarsGroup _ | RelationSlot _ -> None) vars
   in
   let occurrences =
     List.fold_left (fun acc (_, s) ->
@@ -769,6 +770,9 @@ let cond_test ~ctor_of ~deps_of = function
 
 let render_cond ~ctor_of ~deps_of cond body =
   sprintf {|(if %s then %s else "")|} (cond_test cond ~ctor_of ~deps_of) body
+
+let relation_chosen name = sprintf "__sqlgg_slot_%s" name
+let relation_template name = sprintf "__sqlgg_relation_%s" name
 
 let make_sql ~to_literal ~join_ctors l =
   let rec render l =
@@ -818,6 +822,9 @@ let make_sql ~to_literal ~join_ctors l =
         |> sprintf {|"SELECT %s WHERE FALSE"|} in
       let not_empty = gen_tuple_substitution ~to_literal ~is_row:true label schema in
       Some (sprintf {|( if %s = [] then %s else ( "VALUES " ^ %s ) )|} label empty not_empty)
+    | `Relation id ->
+      let name = make_param_name 0 id in
+      Some (sprintf "(%s %s)" (relation_template name) (relation_chosen name))
   and render_arms ~is_poly name arms =
     sprintf "(match %s with %s)"
       (make_param_name 0 name)
@@ -906,6 +913,7 @@ let emit_dynamic_select_body ~c ~dynamic_infos ~in_module ~with_callback ~sql_pi
           ~deps_of:(fun _ -> deps_ref di)
       in
       build_parts (expr :: acc) pending_comma rest
+    | `Relation _ :: _ -> failwith "relation slots cannot be combined with dynamic_select yet"
     | (`Choice _ | `Optional _ | `DynamicSelect _ | `SubstIn _ | `DynamicIn _ | `SubstTuple _) as piece :: rest ->
       let expr = make_sql ~to_literal:make_to_literal ~join_ctors [piece] in
       let acc = if pending_comma then expr :: quote "," :: acc else expr :: acc in
@@ -991,8 +999,236 @@ let emit_dynamic_module_select ~module_kind ~dynamic_infos ~sql_pieces ({ stmt; 
   emit_func ~name:"select" ~has_callback:with_callback ~format_input ~module_kind stmt
     (fun c -> emit_dynamic_select_body ~c ~dynamic_infos ~in_module:true ~with_callback ~sql_pieces q)
 
-let emit_sql_with_subst subst (stmt : Query.t) sql_pieces =
-  let sql = make_sql ~to_literal:make_to_literal ~join_ctors:(join_ctors_of_vars stmt.vars) sql_pieces in
+let relation_name (slot : Relation_slot.t) = Relation_slot.Name.to_string slot.name
+
+let relation_setter name = sprintf "__sqlgg_set_%s" name
+let relation_counter name = sprintf "__sqlgg_count_%s" name
+let relation_getter i = sprintf "__sqlgg_get_%d" i
+let relation_param_setter param = sprintf "__sqlgg_bind_%s" param
+
+module Relation : sig
+  type t = private {
+    slot : Relation_slot.t;
+    label : string;
+    home : string;
+    scoped : string;
+  }
+  val labels : taken:string list -> string list -> string list
+  val all : labels_taken:string list -> modules_taken:string list -> Relation_slot.t list -> t list
+end = struct
+  type t = {
+    slot : Relation_slot.t;
+    label : string;
+    home : string;
+    scoped : string;
+  }
+  let labels ~taken names =
+    List.drop (List.length taken) (Name.idents ~prefix:"arg" (taken @ List.map String.uncapitalize_ascii names))
+  let all ~labels_taken ~modules_taken slots =
+    let args = labels ~taken:labels_taken (List.map relation_name slots) in
+    let homes = labels ~taken:(List.map String.uncapitalize_ascii modules_taken) args in
+    List.map2 (fun slot (label, home) ->
+      { slot; label; home = String.capitalize_ascii home; scoped = "Sqlgg_slot_" ^ label })
+      slots (List.combine args homes)
+end
+
+let apply_type name = function
+  | [] -> name
+  | [ x ] -> x ^ " " ^ name
+  | l -> "(" ^ String.concat ", " l ^ ") " ^ name
+
+let relation_own_params (inst : Relation_slot.instance) =
+  unique_by ~equal:String.equal ~hash:Hashtbl.hash ~key:(fun (own : Relation_slot.own_param) -> own.name)
+    inst.own_params
+
+let emit_relation_module { Relation.slot; scoped; _ } =
+  let ocaml_type ~what typ meta find =
+    let base =
+      match resolve_codec find typ meta, Sql.Meta.find_opt meta "module" with
+      | Builtin_codec { t = UInt64; _ }, _ -> "Unsigned.UInt64.t"
+      | Builtin_codec ({ t = Int | Text | Blob | Float | Bool | Datetime | Decimal _ | Union _ | StringLiteral _
+                           | FloatingLiteral _ | Json_path | One_or_all | Json | Any; _ } as t), _ ->
+        sprintf "T.Types.%s.t" (L.as_lang_type t)
+      | Custom_codec _, Some m -> m ^ ".t"
+      | Custom_codec _, None ->
+        fail "%s depends on a relation slot and has a codec without module=, its type is not known" what
+      | Enum_codec _, _ -> fail "%s depends on a relation slot and is an enum, not supported yet" what
+    in
+    if Type.is_nullable typ then base ^ " option" else base
+  in
+  let evidence_type = function
+    | Relation_slot.Column_type (_, attr) ->
+      ocaml_type ~what:(sprintf "column %s" attr.name) attr.domain attr.meta codec_get_column
+    | Parameter_type (n, (typ, meta)) ->
+      ocaml_type ~what:(sprintf "parameter @%s" n) typ meta codec_set_param
+    | Coupling_kind (_, kind) ->
+      let tag =
+        match kind with
+        | Int_kind -> "Int"
+        | UInt64_kind -> "UInt64"
+        | Text_kind -> "Text"
+        | Blob_kind -> "Blob"
+        | Float_kind -> "Float"
+        | Decimal_kind -> "Decimal"
+        | Bool_kind -> "Bool"
+        | Datetime_kind -> "Datetime"
+        | Json_kind -> "Json"
+        | Enum_kind ctors ->
+          let spell ctor =
+            String.concat "" (List.map (function
+              | 'a'..'z' | 'A'..'Z' | '0'..'9' as c -> String.make 1 c
+              | c -> sprintf "_%02x" (Char.code c)) (String.explode ctor))
+          in
+          "Enum_" ^ String.concat "__" (List.map spell ctors)
+      in
+      sprintf "[ `%s ]" tag
+  in
+  let builders =
+    List.map (fun (inst : Relation_slot.instance) ->
+      let own = relation_own_params inst in
+      inst.candidate,
+      apply_type "t" (List.map evidence_type inst.evidence),
+      List.map2 (fun label (own : Relation_slot.own_param) ->
+        label, ocaml_type ~what:(sprintf "parameter @%s" own.name) own.param.typ own.meta codec_set_param)
+        (Relation.labels ~taken:[] (List.map (fun (own : Relation_slot.own_param) -> own.name) own)) own)
+      (Relation_slot.instances slot)
+  in
+  let type_head = "type " ^ apply_type "t" (List.map (const "_") (Relation_slot.indices slot)) in
+  let ctors () =
+    List.iter (fun ((candidate : Relation_candidate.t), typ, args) ->
+      match List.map snd args with
+      | [] -> output "| %s : %s" candidate.constructor typ
+      | payload -> output "| %s : %s -> %s" candidate.constructor (String.concat " * " payload) typ)
+      builders
+  in
+  output "module type %s = sig" scoped;
+  indented (fun () ->
+    output "%s = private" type_head;
+    indented ctors;
+    List.iter (fun ((candidate : Relation_candidate.t), typ, args) ->
+      output "val %s : %s%s" candidate.builder
+        (String.concat "" (List.map (fun (label, typ) -> sprintf "%s:%s -> " label typ) args)) typ)
+      builders);
+  output "end";
+  emit_module scoped (fun () ->
+    output "%s =" type_head;
+    indented ctors;
+    List.iter (fun ((candidate : Relation_candidate.t), _, args) ->
+      match List.map fst args with
+      | [] -> output "let %s = %s" candidate.builder candidate.constructor
+      | names ->
+        output "let %s %s = %s (%s)" candidate.builder
+          (String.concat " " (List.map (fun n -> "~" ^ n) names))
+          candidate.constructor (String.concat ", " names))
+      builders)
+
+let postgresql_numbered = "__sqlgg_postgresql_numbered"
+
+let postgresql_pieces template =
+  sprintf "List.concat [%s]" (String.concat "; " (List.map (function
+    | `Text s -> sprintf "[ `Text %s ]" (quote s)
+    | `Bind (_ : Sql_template.bind) -> "[ `Param ]"
+    | `Relation id ->
+      let name = make_param_name 0 id in
+      sprintf "%s %s" (relation_template name) (relation_chosen name)
+    | (`SubstIn _ | `Choice _ | `Optional _ | `DynamicSelect _ | `DynamicIn _ | `SubstTuple _ | `Cond _) as piece ->
+      sprintf "[ `Text %s ]"
+        (make_sql ~to_literal:make_to_literal ~join_ctors:[] (Sql_template.fill ~spell:Gen.spell [ piece ])))
+    template))
+
+let relation_provider (stmt : Query.t) index =
+  List.find_opt (fun slot -> List.exists (Relation_slot.equal_index index) (Relation_slot.indices slot)) stmt.relation_slots
+
+let emit_relation_helpers (stmt : Query.t) relations =
+  let value name = sprintf "__sqlgg_param_%s" name in
+  let own_vars (inst : Relation_slot.instance) =
+    List.map (fun (own : Relation_slot.own_param) -> Sql.Single (own.param, own.meta)) inst.own_params
+  in
+  let sql_name (name : Sql.table_name) =
+    let ident s =
+      match !Dialect.selected with
+      | Dialect.MySQL | TiDB -> Gen_migrations.quote_id s
+      | SQLite | PostgreSQL -> sprintf {|"%s"|} (String.concat {|""|} (String.split_on_char '"' s))
+    in
+    String.concat "." (List.map ident (option_list name.db @ [ name.tn ]))
+  in
+  output "open struct";
+  indented (fun () ->
+    let (sql_type, sql_of_table, sql_of_query) =
+      match !Gen.params_mode with
+      | Some PostgreSQL ->
+        output "let %s pieces =" postgresql_numbered;
+        indented (fun () ->
+          output "snd (List.fold_left (fun (n, sql) -> function";
+          indented (fun () ->
+            output "| `Text s -> n, sql ^ s";
+            output {|| `Param -> n + 1, sql ^ "$" ^ string_of_int n) (1, "") pieces)|}));
+        "[ `Text of string | `Param ] list", (fun name -> sprintf "[ `Text %s ]" (quote name)), postgresql_pieces
+      | Some (Named | Unnamed | Oracle) | None ->
+        "string", quote,
+        fun template ->
+          make_sql ~to_literal:make_to_literal ~join_ctors:[] (Sql_template.fill ~spell:Gen.spell template)
+    in
+    List.iter (fun { Relation.slot; scoped = m; _ } ->
+      let v = relation_name slot in
+      let chosen = relation_chosen v in
+      let indices = Relation_slot.indices slot in
+      let pattern ?(own = "_") (inst : Relation_slot.instance) =
+        match inst.own_params with
+        | [] -> sprintf "%s.%s" m inst.candidate.constructor
+        | _ :: _ -> sprintf "%s.%s %s" m inst.candidate.constructor own
+      in
+      let helper name ~result ~args arm =
+        let annotation =
+          match List.mapi (fun k _ -> sprintf "i%d" k) indices with
+          | [] -> sprintf "%s.t -> %s" m result
+          | vars -> sprintf "type %s. %s -> %s" (String.concat " " vars) (apply_type (m ^ ".t") vars) result
+        in
+        output "let %s : %s = fun %s -> match %s with" name annotation (String.concat " " (chosen :: args)) chosen;
+        indented (fun () -> List.iter arm (Relation_slot.instances slot))
+      in
+      helper (relation_template v) ~result:sql_type ~args:[] (fun inst ->
+        output "| %s -> %s" (pattern inst)
+          (match inst.candidate.origin with
+           | Relation_candidate.Table (name, _) -> sql_of_table (sql_name name)
+           | Query entry -> sql_of_query ((`Text "(" :: Sql_template.of_sql entry.sql (own_vars inst)) @ [ `Text ")" ])));
+      helper (relation_counter v) ~result:"int" ~args:[] (fun inst ->
+        output "| %s -> %s" (pattern inst) (eval_count_params (own_vars inst)));
+      helper (relation_setter v) ~result:"T.params -> unit" ~args:[ "p" ] (fun inst ->
+        let names = List.map (fun (own : Relation_slot.own_param) -> value own.name) (relation_own_params inst) in
+        output "| %s ->" (pattern inst ~own:(sprintf "(%s)" (String.concat ", " names)));
+        indented (fun () ->
+          List.iteri (fun i (own : Relation_slot.own_param) ->
+            set_param ~meta:own.meta i { own.param with id = { own.param.id with value = Some (value own.name) } })
+            inst.own_params;
+          output "ignore p"));
+      List.iteri (fun k index ->
+        let provided =
+          Option.map_default (fun (provider : Relation_slot.t) -> Relation_slot.Name.equal provider.name slot.name) false
+            (relation_provider stmt index)
+        in
+        match index with
+        | Relation_slot.Column i when provided ->
+          helper (relation_getter i) ~result:(sprintf "T.row -> int -> i%d" k) ~args:[ "row"; "idx" ] (fun inst ->
+            match List.nth inst.evidence k with
+            | Column_type (_, attr) -> output "| %s -> %s" (pattern inst) (format_get_column ~row:"row" ~idx:"idx" attr)
+            | Parameter_type _ | Coupling_kind _ -> ())
+        | Parameter n when provided ->
+          helper (relation_param_setter n) ~result:(sprintf "T.params -> i%d -> unit" k) ~args:[ "p"; value n ] (fun inst ->
+            match List.nth inst.evidence k with
+            | Parameter_type (_, (typ, meta)) ->
+              output "| %s ->" (pattern inst);
+              indented (fun () ->
+                set_param ~meta 0 (make_param ~id:(dummy_loc (Some (value n))) ~typ);
+                output "()")
+            | Column_type _ | Coupling_kind _ -> ())
+        | Column _ | Parameter _ | Coupling _ -> ())
+        indices)
+      relations);
+  output "end"
+
+let emit_sql_with_subst ~make_sql subst (stmt : Query.t) sql_pieces =
+  let sql = make_sql ~join_ctors:(join_ctors_of_vars stmt.vars) sql_pieces in
   match subst with
   | [] -> sql
   | vars ->
@@ -1009,9 +1245,10 @@ let emit_sql_with_subst subst (stmt : Query.t) sql_pieces =
     output "in";
     "__sqlgg_sql"
 
-let generate_stmt ~return_expr ~module_kind index ({ stmt; _ } as q : Query.named) =
+let generate_stmt ?(emit = gen_func ~dynamic_infos:[]) ?(get_column = get_column) ?(params_binder = output_params_binder)
+    ?(make_sql = make_sql ~to_literal:make_to_literal) ~return_expr ~module_kind index ({ stmt; _ } as q : Query.named) =
   if not (supports_module_kind module_kind stmt) then () else
-  gen_func ~dynamic_infos:[] ~module_kind q @@ fun c ->
+  emit ~module_kind q @@ fun c ->
   let empty_exec_result =
     sprintf {|%s { T.affected_rows = 0L; insert_id = None }|} return_expr
   in
@@ -1020,18 +1257,18 @@ let generate_stmt ~return_expr ~module_kind index ({ stmt; _ } as q : Query.name
     output "%s" empty_exec_result
   end else
   let sql_pieces = Gen.get_sql q in
-  let sql = emit_sql_with_subst (Props.substs stmt.props) stmt sql_pieces in
+  let sql = emit_sql_with_subst ~make_sql (Props.substs stmt.props) stmt sql_pieces in
   let (func, callback) =
     match stmt.schema with
     | [] -> "execute", ""
     | _ ->
       select_func_of_kind stmt.kind,
       match module_kind, stmt.kind with
-      | (`Direct | `Fold | `List), Stmt.Select (`Zero_one | `One) -> output_select1_cb index stmt.schema
-      | _ -> output_schema_binder_labeled index stmt.schema
+      | (`Direct | `Fold | `List), Stmt.Select (`Zero_one | `One) -> output_select1_cb ~get_column index stmt.schema
+      | _ -> output_schema_binder_labeled ~get_column index stmt.schema
   in
   let unprepared = can_execute_unprepared stmt in
-  let params_binder_name = if unprepared then "" else output_params_binder index stmt.vars in
+  let params_binder_name = if unprepared then "" else params_binder index stmt.vars in
   c.c_init ();
   let callback =
     c.c_callback
@@ -1238,12 +1475,103 @@ let generate_dynamic_select_modules stmts =
     )
   ) stmts
 
+let generate_relation_slot_modules ~return_expr stmts =
+  List.iteri (fun index ({ name; stmt; _ } as q : Query.named) ->
+    match stmt.relation_slots with
+    | [] -> ()
+    | _ :: _ ->
+      let kinds = List.filter (fun module_kind -> supports_module_kind module_kind stmt) [`Single; `Fold; `List] in
+      let statement = "Sqlgg_statement" in
+      let relations =
+        let names = List.map relation_name stmt.relation_slots in
+        Relation.all stmt.relation_slots
+          ~labels_taken:(List.filter (fun name -> not (List.exists (String.equal name) names))
+            (Props.substs stmt.props @ names_of_vars stmt.vars))
+          ~modules_taken:(statement :: List.map module_kind_name kinds)
+      in
+      let emit ~module_kind (_ : Query.named) body =
+        let indices = List.concat_map (fun { Relation.slot; _ } -> Relation_slot.indices slot) relations in
+        let type_variable index = sprintf "'i%d" (fst (List.findi (fun _ -> Relation_slot.equal_index index) indices)) in
+        emit_func ~name:"select" ~has_callback:(has_row_callback stmt || module_kind = `Single) ~module_kind stmt body
+          ~format_input:(fun v ->
+            match List.find_opt (fun { Relation.slot; _ } -> String.equal v (relation_name slot)) relations with
+            | Some { slot; label; scoped; _ } ->
+              sprintf "~%s:(%s : %s)" label (relation_chosen v)
+                (apply_type (scoped ^ ".t") (List.map type_variable (Relation_slot.indices slot)))
+            | None -> format_func_input ~dyn_annot:identity [] v)
+      in
+      let provided helper index =
+        Option.map (fun slot -> sprintf "%s %s" helper (relation_chosen (relation_name slot)))
+          (relation_provider stmt index)
+      in
+      let get_column index attr =
+        match provided (relation_getter index) (Relation_slot.Column index) with
+        | Some getter -> sprintf "(%s stmt %d)" getter index
+        | None -> get_column index attr
+      in
+      let params_binder _ vars =
+        let vars = exclude_in_vars vars in
+        let chosen helper = function
+          | Sql.RelationSlot { id; _ } ->
+            let name = make_param_name 0 id in
+            Some (sprintf "%s %s" (helper name) (relation_chosen name))
+          | Single _ | SingleIn _ | ChoiceIn _ | Choice _ | DynamicSelect _ | DynamicSelectJoin _ | TupleList _
+          | OptionActionChoice _ | SharedVarsGroup _ -> None
+        in
+        let leaf ~meta index (p : Type.t param) =
+          match
+            Stdlib.Option.bind p.id.value (fun n -> provided (relation_param_setter n) (Relation_slot.Parameter n))
+          with
+          | Some setter -> output "%s p %s;" setter (show_param_name p index)
+          | None -> set_param ~meta index p
+        in
+        emit_set_params
+          ~count:(String.concat " + " (eval_count_params vars :: List.filter_map (chosen relation_counter) vars))
+          (fun () ->
+            List.iteri (fun i var ->
+              match chosen relation_setter var with
+              | Some setter -> output "%s p;" setter
+              | None -> set_var ~leaf i var)
+              vars)
+      in
+      let make_sql =
+        match !Gen.params_mode with
+        | Some PostgreSQL -> fun ~join_ctors:_ _ -> sprintf "(%s (%s))" postgresql_numbered (postgresql_pieces q.template)
+        | Some (Named | Unnamed | Oracle) | None -> make_sql ~to_literal:make_to_literal
+      in
+      empty_line ();
+      emit_module (String.capitalize_ascii name) (fun () ->
+        output "open struct";
+        indented (fun () ->
+          emit_module statement (fun () ->
+            List.iter emit_relation_module relations;
+            output "module Make %s = struct"
+              (String.concat " " (List.map (fun { Relation.scoped; _ } -> sprintf "(%s : %s)" scoped scoped) relations));
+            indented (fun () ->
+              emit_relation_helpers stmt relations;
+              empty_line ();
+              let generate = generate_stmt ~emit ~get_column ~params_binder ~make_sql ~return_expr in
+              generate ~module_kind:`Direct index q;
+              List.iter (fun module_kind ->
+                emit_module_annotated (module_kind_name module_kind) (fun () -> generate ~module_kind index q))
+                kinds);
+            output "end"));
+        output "end";
+        empty_line ();
+        List.iter (fun { Relation.home; scoped; _ } ->
+          output "module %s : %s.%s = %s.%s" home statement scoped statement scoped)
+          relations;
+        output "include %s.Make %s" statement
+          (String.concat " " (List.map (fun { Relation.home; _ } -> sprintf "(%s)" home) relations))))
+    stmts
+
 let generate_stmt_wrapper ~return_expr ~module_kind index ({ stmt; _ } as q : Query.named) =
   let dynamic_infos = get_all_dynamic_select_infos q in
-  match dynamic_infos with
-  | [] -> generate_stmt ~return_expr ~module_kind index q
-  | [_] -> ()
-  | _ :: _ :: _ ->
+  match stmt.relation_slots, dynamic_infos with
+  | _ :: _, _ -> ()
+  | [], [] -> generate_stmt ~return_expr ~module_kind index q
+  | [], [_] -> ()
+  | [], _ :: _ :: _ ->
     if supports_module_kind module_kind stmt then
       gen_func ~dynamic_infos ~module_kind q (fun c ->
         emit_dynamic_select_body ~c ~dynamic_infos ~in_module:false ~with_callback:true
@@ -1257,6 +1585,7 @@ let generate_direct_body ~io stmts =
   in
   generate_enum_modules stmts;
   generate_dynamic_select_modules stmts;
+  generate_relation_slot_modules ~return_expr stmts;
   empty_line ();
   List.iteri (generate_stmt_wrapper ~return_expr ~module_kind:`Direct) stmts
 
@@ -1291,7 +1620,10 @@ let generate ~gen_io ~migrations name stmts =
     stmts;
   [`Single; `Fold; `List]
   |> List.filter (fun module_kind ->
-    List.exists (fun (q : Query.named) -> supports_module_kind module_kind q.stmt) stmts)
+    List.exists (fun ({ stmt; _ } : Query.named) ->
+      match stmt.relation_slots with
+      | [] -> supports_module_kind module_kind stmt
+      | _ :: _ -> false) stmts)
   |> List.iteri (fun i module_kind ->
     if i > 0 then output "";
     emit_module_annotated (module_kind_name module_kind) (fun () ->
@@ -1356,6 +1688,8 @@ let generate ~gen_io ~migrations name stmts =
 module Generator_base = struct
 
   type t = unit
+
+  let relation_slots = Gen.Relation_slots_supported
 
   let start () = ()
 

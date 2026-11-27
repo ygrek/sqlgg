@@ -35,14 +35,14 @@ module String_set = struct
   let t_jsonschema = Jsonkit.Primitives.(list_jsonschema string_jsonschema)
 end
 
-let unique_by ~key l =
-  let (_, kept) =
-    List.fold_left (fun ((seen, kept) as acc) x ->
+let unique_by (type k) ~(equal : k -> k -> bool) ~(hash : k -> int) ~key l =
+  let module Seen = Hashtbl.Make (struct type t = k let equal = equal let hash = hash end) in
+  let seen = Seen.create 16 in
+  List.rev
+    (List.fold_left (fun kept x ->
       let k = key x in
-      if String_set.mem k seen then acc else (String_set.add k seen, x :: kept))
-      (String_set.empty, []) l
-  in
-  List.rev kept
+      if Seen.mem seen k then kept else (Seen.replace seen k (); x :: kept))
+      [] l)
 
 let fail fmt = Printf.ksprintf failwith fmt
 let failed ~at fmt = Printf.ksprintf (fun s -> raise (At (at, Failure s))) fmt

@@ -45,4 +45,4 @@ let find_column_opt t name =
 let find_opt symbols name =
   List.find_opt (fun sym -> String.equal sym.name name) symbols
 
-let unique = Prelude.unique_by ~key:(fun sym -> sym.name)
+let unique = Prelude.unique_by ~equal:String.equal ~hash:Hashtbl.hash ~key:(fun sym -> sym.name)
