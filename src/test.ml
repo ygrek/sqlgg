@@ -9,7 +9,7 @@ open Stmt
 
 let schema_to_attrs schema =
   List.filter_map (function
-    | Sql.Attr attr -> Some attr
+    | Sql.Attr { value = attr; _ } -> Some attr
     | Dynamic _ -> None
   ) schema
 
@@ -2995,12 +2995,31 @@ let test_split_locates_statements () =
     [ None, 1; Some "x.sql", 8 ]
     (located "a\n# 7 \"x.sql\"\nb;\nc")
 
+let test_line_starts_locate_stripped_offsets () =
+  let sql =
+    "SELECT col_a,\n  -- [sqlgg] module=M\n  col_b, /* one\n two */ col_c\nFROM t -- tail\nWHERE d = @d"
+  in
+  let stmt =
+    match Statements.split sql with
+    | [ stmt ] -> stmt
+    | _ -> assert_failure "expected a single statement"
+  in
+  let stripped = Statements.strip_comments stmt in
+  let src = { Query.file = "q.sql"; line = 1; line_starts = stripped.line_starts } in
+  let line_of token = Query.line_at src (String.find stripped.text token) in
+  assert_equal ~printer:string_of_int 1 (line_of "col_a");
+  assert_equal ~printer:string_of_int ~msg:"a property line leaves no newline behind" 3 (line_of "col_b");
+  assert_equal ~printer:string_of_int ~msg:"a block comment spans lines" 4 (line_of "col_c");
+  assert_equal ~printer:string_of_int 5 (line_of "FROM");
+  assert_equal ~printer:string_of_int ~msg:"a line comment ends its line" 6 (line_of "@d")
+
 let test_strip_comments_preserves_token_boundaries () =
   let statement : Statements.t =
     { text = "a/*x*/b/*yy*/c";
       props = [];
       pos = 0, 14;
       src = { file = None; line = 1 };
+      line_starts = [];
       metadata = [ 6, [ "first", "1" ]; 13, [ "second", "2" ] ];
       comments = [ 1, 6; 7, 13 ];
       errors = [] }
@@ -3157,6 +3176,7 @@ let run () =
     "test_fn_group_by_arg" >::: test_fn_group_by_arg;
     "test_join_hole_whitespace" >::: test_join_hole_whitespace;
     "test_split_locates_statements" >:: test_split_locates_statements;
+    "test_line_starts_locate_stripped_offsets" >:: test_line_starts_locate_stripped_offsets;
     "test_strip_comments_preserves_token_boundaries"
     >:: test_strip_comments_preserves_token_boundaries;
     "test_capture_restores_on_exception" >:: test_capture_restores_on_exception;

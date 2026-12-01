@@ -120,10 +120,12 @@ let merge_params l =
       vars @ all_vars, merge_stmt_annotations annotations all_annotations)
     l ([], no_stmt_annotations)
 
-let attrs_only msg =
+let located_attrs_only msg =
   List.map (function
-    | AttrWithSources attr -> attr
+    | AttrWithSources column -> column
     | DynamicWithSources _ -> fail "%s" msg)
+
+let attrs_only msg columns = List.map (fun column -> column.value) (located_attrs_only msg columns)
 
 let empty_env = { query_has_grouping = false;
   tables = []; schema = [];
@@ -283,7 +285,7 @@ let make_dynamic_select ~env columns =
           let source = match sources with s :: _ -> Some s | [] -> None in
           let col_name = unique_name used name in
           let expr = Column { collated = { cname = name; tname = source; cpos = dummy_pos }; collation = None } in
-          let choice = { ctor = { value = Some col_name; pos = Sql.dummy_pos }; ctor_pos = dummy_pos; body = Some expr }, column_pos in
+          let choice = { ctor = { value = Some col_name; pos = column_pos }; ctor_pos = dummy_pos; body = Some expr }, column_pos in
           choice :: choices, String_set.add col_name used, idx + 1
         ) ([], used, idx) schema
       in
@@ -1087,11 +1089,11 @@ and infer_schema env columns =
 (*   let all = tables |> List.map snd |> List.flatten in *)
   let refine = Attr_refinement.apply env.attr_refinement in
   let resolve1 = function
-    | { value = All; _ } ->
-      List.map (fun x -> AttrWithSources (refine x)) env.schema, []
-    | { value = AllOf t; _ } ->
-      List.map (fun x -> AttrWithSources (refine x)) (schema_of ~env t), []
-    | { value = Expr ({ value = expr; _ }, alias); _ } ->
+    | { value = All; pos } ->
+      List.map (fun x -> AttrWithSources { value = refine x; pos }) env.schema, []
+    | { value = AllOf t; pos } ->
+      List.map (fun x -> AttrWithSources { value = refine x; pos }) (schema_of ~env t), []
+    | { value = Expr ({ value = expr; pos = expr_pos }, alias); _ } ->
       let apply_alias col =
         Option.map_default
           (fun alias ->
@@ -1125,11 +1127,11 @@ and infer_schema env columns =
           in
           DynamicWithSources (p, dynamic)
         | e ->
-          AttrWithSources (e |> resolve_expr |> refine |> apply_alias)
+          AttrWithSources { value = e |> resolve_expr |> refine |> apply_alias; pos = expr_pos }
       in
       let result_aliases =
         match alias, col with
-        | Some alias, AttrWithSources { attr; _ } ->
+        | Some alias, AttrWithSources { value = { attr; _ }; _ } ->
           [ { value = attr; pos = alias.pos } ]
         | Some _, DynamicWithSources _ | None, _ -> []
       in
@@ -1155,8 +1157,8 @@ and get_params_of_columns env columns =
     let (ctors, annotations) =
       List.fold_right (fun ({ ctor = n; body; _ } as c) (ctors, annotations) ->
         match body with
-        | Some (Column { collated = { cname; tname; _ }; _ })
-            when Pos.equal n.pos dummy_pos ->
+        | Some (Column { collated = { cname; tname; cpos }; _ })
+            when Pos.equal cpos dummy_pos ->
           let sql = tname |> Option.map_default (fun t -> Printf.sprintf "%s.%s" (show_table_name t) cname) cname in
           Verbatim (Stdlib.Option.value ~default:cname n.value, sql) :: ctors, annotations
         | None ->
@@ -1399,7 +1401,7 @@ and eval_select ~order env { source_pos; columns; from; where; group; having; } 
     | Top_level | Subquery -> final_schema
   in
   let final_schema' = List.concat_map (function
-    | AttrWithSources attr -> [attr]
+    | AttrWithSources { value; _ } -> [value]
     | DynamicWithSources (_, l) -> List.map (fun f -> f.Sql.field_attr) l
   ) final_schema in
   (* use schema without aliases here *)
@@ -1499,7 +1501,7 @@ and eval_source env (x, alias) =
           Stdlib.Option.to_list alias_tn @ attr.Schema.Source.Attr.sources }
     in
     let s, dyn = List.partition_map (function
-      | AttrWithSources attr -> Left (add_alias attr)
+      | AttrWithSources { value; _ } -> Left (add_alias value)
       | DynamicWithSources (p, cols) ->
         Right (DynamicWithSources (p, List.map (fun f -> { f with Sql.field_attr = add_alias f.Sql.field_attr }) cols))
     ) s in
@@ -1649,13 +1651,15 @@ and eval_compound ~env result =
     if other = [] then s1
     else (
       (* TODO: next step is to support it for UNIONS (but if it's possible to control it) *)
-      let attrs = attrs_only "Union/Except/Intersect doesn't support dynamic columns" in
-      List.map (fun x -> AttrWithSources x) @@ List.fold_left Schema.compound (attrs s1) (List.map attrs s2l)
+      let msg = "Union/Except/Intersect doesn't support dynamic columns" in
+      let first = located_attrs_only msg s1 in
+      List.fold_left Schema.compound (List.map (fun column -> column.value) first) (List.map (attrs_only msg) s2l)
+      |> List.map2 (fun column value -> AttrWithSources { column with value }) first
     )
   in
   let (p3, order_annotations) =
     let schema = List.concat_map (function
-      | AttrWithSources attr -> [attr]
+      | AttrWithSources { value; _ } -> [value]
       | DynamicWithSources (_, a) -> List.map (fun f -> f.Sql.field_attr) a
     ) final_schema in
     params_of_order order schema env in

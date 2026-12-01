@@ -207,9 +207,7 @@ let parse argv =
                 info [ "line-directives" ]
                   ~doc:
                     "Emit $(b,# <line> \"<file.sql>\") directives in the \
-                     generated OCaml module. Requires $(b,--output), whose \
-                     path is used to hand line numbering back outside \
-                     migration functions." );
+                     generated OCaml module (requires $(b,--output))." );
             ])
     in
     Term.(

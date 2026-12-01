@@ -122,28 +122,48 @@ let make_indent () = String.make !indentation ' '
 
 let sink = ref (fun s -> print_string s; if String.equal s "\n" then flush stdout)
 
-let line_directives : string option ref = ref None
-let query_directive : string option ref = ref None
-let output_line : int ref = ref 1
+type numbering =
+  | Generated_file
+  | Pinned of { line : int; file : string }
+  | After_pinned
+
+type line_directives = {
+  generated_file : string;
+  mutable output_line : int;
+  mutable numbering : numbering;
+}
+
+let line_directives : line_directives option ref = ref None
+
+let enable_line_directives generated_file =
+  line_directives := Some { generated_file; output_line = 1; numbering = Generated_file }
 
 let emit s =
   !sink s;
-  if Option.is_some !line_directives then
-    String.iter (fun c -> if c = '\n' then incr output_line) s
+  Option.may
+    (fun state -> String.iter (fun c -> if c = '\n' then state.output_line <- state.output_line + 1) s)
+    !line_directives
 
 let emit_line str =
-  Option.may emit !query_directive;
+  Option.may
+    (fun state ->
+      let emit_directive line file = emit (sprintf "# %d %S\n" line file) in
+      match state.numbering with
+      | Generated_file -> ()
+      | Pinned { line; file } -> emit_directive line file
+      | After_pinned ->
+        emit_directive (state.output_line + 1) state.generated_file;
+        state.numbering <- Generated_file)
+    !line_directives;
   emit str;
   emit "\n"
 
-let with_src (src : Query.src option) f =
+let with_src (src : Query.src option) ~offset f =
   match !line_directives, src with
   | None, _ | Some _, None -> f ()
-  | Some generated_file, Some { file; line } ->
-    let directive line file = sprintf "# %d %S\n" line file in
-    query_directive := Some (directive line file);
-    Fun.protect f ~finally:(fun () -> query_directive := None);
-    emit (directive (!output_line + 1) generated_file)
+  | Some state, Some src ->
+    state.numbering <- Pinned { line = Query.line_at src offset; file = src.file };
+    Fun.protect f ~finally:(fun () -> state.numbering <- After_pinned)
 
 let capture f =
   let buffer = Buffer.create 4096 in

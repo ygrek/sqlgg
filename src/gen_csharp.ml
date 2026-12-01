@@ -10,7 +10,7 @@ open Sql
 
 let schema_to_attrs schema =
   List.filter_map (function
-    | Sql.Attr attr -> Some attr
+    | Sql.Attr { value = attr; _ } -> Some attr
     | Dynamic _ -> None
   ) schema
 

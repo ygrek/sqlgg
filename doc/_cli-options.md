@@ -6,8 +6,8 @@
   -category {all|none|[-]<category>{,<category>}+}    Only generate code for these specific query categories (possible values: DDL DQL DML DCL TCL)
   -open <file>                                        Make definitions (schema, reusable queries) from <file> available without generating code for it (unless the file is also given as an input)
   -dynamic-select                                     Generate static and dynamic version for every SELECT (dynamic allows to pick columns per call)
-  -line-directives                                    Emit `# <line> "<file.sql>"` directives so that OCaml and merlin report errors in a generated query function on the line the query starts at (caml/caml_io only)
-  -line-directives-file <file>                        Name of the generated file, used by -line-directives to hand numbering back to it outside of query functions (default: <input.sql>.ml for a single input file; required with several input files and with -migrate)
+  -line-directives                                    Emit `# <line> "<file.sql>"` directives for queries and user codecs (caml/caml_io only)
+  -line-directives-file <file>                        Generated .ml path for -line-directives (default: <input.sql>.ml; required with several inputs, stdin, or -migrate)
   -                                                   Read sql from stdin
   -json-schema                                        Print the JSON Schema of -gen json output and exit
 

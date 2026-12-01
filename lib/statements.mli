@@ -7,6 +7,7 @@ type t = {
   props : Props.t list;
   pos : Sql.Pos.t;
   src : src;
+  line_starts : int list;
   metadata : (int * metadata) list;
   comments : Sql.Pos.t list;
   errors : (Sql.Pos.t * string) list;

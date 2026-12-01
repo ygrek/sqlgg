@@ -196,6 +196,11 @@ let codec_get_column, codec_set_param =
   in
   codec "get_column", codec "set_param"
 
+let with_codec_src src ~offset codec f =
+  match codec with
+  | Some (_ : string) -> with_src src ~offset f
+  | None -> f ()
+
 type codec_impl =
   | Custom_codec of string
   | Enum_codec of string
@@ -229,9 +234,9 @@ module T = Translate(L)
 (* open L *)
 open T
 
-let schema_to_attrs schema =
+let schema_to_columns schema =
   List.filter_map (function
-    | Sql.Attr attr -> Some attr
+    | Sql.Attr col -> Some col
     | Dynamic _ -> None
   ) schema
 
@@ -243,18 +248,29 @@ let emit_row_binder name emit_body =
   output "in";
   name
 
-let output_schema_binder_labeled _ schema =
-  let attrs = schema_to_attrs schema in
-  let args = idents_of_attrs ~prefix:"r" attrs in
-  let values = List.mapi get_column attrs in
+let output_schema_binder_labeled ~src schema =
+  let cols = schema_to_columns schema in
+  let args = idents_of_attrs ~prefix:"r" (List.map (fun { value; _ } -> value) cols) in
   emit_row_binder "invoke_callback" (fun () ->
     output "callback";
-    indented (fun () -> List.iter2 (fun arg value -> output "%s" (format_labeled_param arg value)) args values))
+    indented (fun () ->
+      List.iteri (fun index (arg, { value = attr; pos }) ->
+        with_codec_src src ~offset:(fst pos) (codec_get_column attr.meta) (fun () ->
+          output "%s" (format_labeled_param arg (get_column index attr))))
+        (List.combine args cols)))
 
-let output_select1_cb _ schema =
-  let attrs = schema_to_attrs schema in
+let output_select1_cb ~src schema =
+  let cols = schema_to_columns schema in
   emit_row_binder "get_row" (fun () ->
-    List.mapi get_column attrs |> String.concat ", " |> indent_endline)
+    match !line_directives with
+    | Some _ when List.exists (fun { value; _ } -> Option.is_some (codec_get_column value.meta)) cols ->
+      let last = List.length cols - 1 in
+      List.iteri (fun index { value = attr; pos } ->
+        with_codec_src src ~offset:(fst pos) (codec_get_column attr.meta) (fun () ->
+          output "%s%s" (get_column index attr) (if index < last then "," else "")))
+        cols
+    | Some _ | None ->
+      cols |> List.mapi (fun index { value; _ } -> get_column index value) |> String.concat ", " |> indent_endline)
 
 let select_func_of_kind = function
 | Stmt.Select `Zero_one -> "select_one_maybe"
@@ -368,16 +384,15 @@ let consumer = function
 
 let emit_func ~name ~has_callback ~format_input ~module_kind (stmt : Query.t) body =
   let c = consumer module_kind in
-  with_src stmt.src (fun () ->
-    let inputs =
-      ((Props.substs stmt.props @ names_of_vars stmt.vars) |> List.map format_input |> inline_values)
-      ^ (if has_callback then " callback" else "")
-      ^ (if module_kind = `Fold then " acc" else "")
-    in
-    output "let %s db %s =" name inputs;
-    indented (fun () ->
-      body c;
-      c.c_finish ()));
+  let inputs =
+    ((Props.substs stmt.props @ names_of_vars stmt.vars) |> List.map format_input |> inline_values)
+    ^ (if has_callback then " callback" else "")
+    ^ (if module_kind = `Fold then " acc" else "")
+  in
+  output "let %s db %s =" name inputs;
+  indented (fun () ->
+    body c;
+    c.c_finish ());
   empty_line ()
 
 let gen_func ~dynamic_infos ~module_kind ({ name; stmt; _ } : Query.named) body =
@@ -467,6 +482,8 @@ let set_param ~meta index param =
       if nullable then set_param_nullable ~bound:"v" ~body:(sprintf "T.set_param_%s p v" ptype)
       else output "T.set_param_%s p %s;" ptype pname
 
+let var_offset ~reference var = Option.default (Sql.var_pos var) reference
+
 type var_class =
   | Bound_param of Sql.Type.t Sql.param * Sql.Meta.t
   | Substituted
@@ -495,7 +512,7 @@ let rec has_set_params vars =
     | Choice_group (_, ctors) -> has_set_params (List.concat_map Sql.ctor_vars ctors)
   ) vars
 
-let set_var ~leaf index var =
+let set_var ~src ~leaf index var =
   let execute_generators = List.iter (fun f -> f ()) in
   let with_indent action = inc_indent (); action (); dec_indent () in
   let unless_empty gens use = if gens = [] then None else Some (fun () -> use gens) in
@@ -523,12 +540,12 @@ let set_var ~leaf index var =
     List.rev payload_names
   in
 
-  let rec filter_generators index vars = List.filter_map (aux index) vars
+  let rec filter_generators ~reference index vars = List.filter_map (aux ~reference index) vars
 
-  and set_param_patterns index vars payload_names =
+  and set_param_patterns ~reference index vars payload_names =
     let bound_names =
       List.filter_map (fun var ->
-        match aux index var, pattern_param_id var with
+        match aux ~reference index var, pattern_param_id var with
         | Some _, Some id -> Some (make_param_name index id)
         | Some _, None -> Stdlib.List.nth_opt (names_of_vars [var]) 0
         | None, _ -> None
@@ -538,16 +555,17 @@ let set_var ~leaf index var =
       if List.mem name bound_names then name else "_"
     ) payload_names
 
-  and aux index var =
+  and aux ~reference index var =
+    let offset = var_offset ~reference var in
     match classify_var var with
     | Bound_param (p, meta) ->
-      Some (fun () -> leaf ~meta index p)
+      Some (fun () -> with_codec_src src ~offset (codec_set_param meta) (fun () -> leaf ~meta index p))
     | Substituted | No_params ->
       None
     | Shared_group vars ->
-      unless_empty (filter_generators index vars) execute_generators
+      unless_empty (filter_generators ~reference:(Some offset) index vars) execute_generators
     | Where_in_group (param, vars) ->
-      unless_empty (filter_generators index vars) (fun generators ->
+      unless_empty (filter_generators ~reference index vars) (fun generators ->
         output "begin match %s with" (make_param_name index param);
         output "| [] -> ()";
         output "| _ :: _ ->";
@@ -557,8 +575,8 @@ let set_var ~leaf index var =
         );
         output "end;")
     | Option_group (name, vars) ->
-      unless_empty (filter_generators index vars) (fun generators ->
-        let patterns = set_param_patterns index vars (option_payload_names vars) in
+      unless_empty (filter_generators ~reference index vars) (fun generators ->
+        let patterns = set_param_patterns ~reference index vars (option_payload_names vars) in
         let param_pattern = match patterns with
           | [single] -> single
           | many -> "(" ^ String.concat ", " many ^ ")"
@@ -573,7 +591,7 @@ let set_var ~leaf index var =
         | Verbatim (n, _) ->
           `Unit (fun () -> output "| %s -> ()" (vname n ~is_poly:true))
         | Simple { ctor = param; body = args; _ } ->
-          let inner = filter_generators index (Stdlib.Option.value ~default:[] args) in
+          let inner = filter_generators ~reference index (Stdlib.Option.value ~default:[] args) in
           let variant_name = make_variant_name i param.value ~is_poly:true in
           let pattern_args =
             match args, inner with
@@ -582,7 +600,7 @@ let set_var ~leaf index var =
             | Some _, [] -> " _"
             | Some vars, _ ->
               let vars = flatten_shared_vars vars in
-              " (" ^ String.concat "," (set_param_patterns index vars (names_of_vars vars)) ^ ")"
+              " (" ^ String.concat "," (set_param_patterns ~reference index vars (names_of_vars vars)) ^ ")"
           in
           (match inner with
           | [] -> `Unit (fun () -> output "| %s%s -> ()" variant_name pattern_args)
@@ -598,7 +616,7 @@ let set_var ~leaf index var =
         execute_generators (units @ gens);
         output "end;")
   in
-  Option.may (fun g -> g ()) (aux index var)
+  Option.may (fun g -> g ()) (aux ~reference:None index var)
 
 let rec eval_count_params vars =
   let (static, choices, bool_choices, choices_in) =
@@ -662,10 +680,10 @@ let rec exclude_in_vars l =
       | v -> Some (Sql.map_sub_vars exclude_in_vars v))
     l
 
-let output_params_binder _ vars =
+let output_params_binder ~src vars =
   match exclude_in_vars vars with
   | [] -> "T.no_params"
-  | vars -> emit_set_params ~count:(eval_count_params vars) (fun () -> List.iteri (set_var ~leaf:set_param) vars)
+  | vars -> emit_set_params ~count:(eval_count_params vars) (fun () -> List.iteri (set_var ~src ~leaf:set_param) vars)
 
 let rec has_bound_params vars =
   List.exists (function
@@ -687,6 +705,39 @@ let make_to_literal meta typ =
     sprintf "(fun v -> T.Types.%s.%s_to_literal (%s v))" trait_type_name (L.as_runtime_repr_name typ) setter
   | Enum_codec m -> sprintf "%s.to_literal" m
   | Builtin_codec t -> sprintf "T.Types.%s.to_literal" (as_literal_type t)
+
+let output_literal_codecs ~src vars =
+  match !line_directives with
+  | None -> make_to_literal
+  | Some _ ->
+    let custom offset =
+      List.filter_map (fun (typ, meta) ->
+        Option.map (fun _ -> make_to_literal meta typ, offset) (codec_set_param meta))
+    in
+    let rec codecs ~reference vars =
+      List.concat_map
+        (fun var ->
+          let offset = var_offset ~reference var in
+          match var with
+          | SingleIn (param, meta) -> custom offset [ param.typ, meta ]
+          | TupleList (_, Insertion schema) -> custom offset (List.map (fun attr -> attr.domain, attr.meta) schema)
+          | TupleList (_, Where_in { value = (types, _); _ }) -> custom offset types
+          | Single _ | TupleList (_, ValueRows _) | DynamicSelectJoin _ -> []
+          | SharedVarsGroup (vars, _) -> codecs ~reference:(Some offset) vars
+          | ChoiceIn _ | Choice _ | DynamicSelect _ | OptionActionChoice _ -> codecs ~reference (Sql.sub_vars var))
+        vars
+    in
+    let bound =
+      codecs ~reference:None vars
+      |> unique_by ~key:fst
+      |> List.mapi (fun index (codec, offset) ->
+        let name = sprintf "__sqlgg_literal_%d" index in
+        with_src src ~offset (fun () -> output "let %s = %s in" name codec);
+        codec, name)
+    in
+    fun meta typ ->
+      let codec = make_to_literal meta typ in
+      Option.default codec (List.assoc_opt codec bound)
 
 let gen_in_substitution ~to_literal meta var =
   if Option.is_none var.id.value then failwith "empty label in IN param";
@@ -862,7 +913,7 @@ let emit_dynamic_select_body ~c ~dynamic_infos ~in_module ~with_callback ~sql_pi
   let set_vars_in_order () =
     let set index = function
       | Sql.DynamicSelect (pid, _) -> output "%s.set p;" (col_ref (find_di_by_pid pid)); index
-      | var -> set_var ~leaf:set_param index var; index + 1
+      | var -> set_var ~src:stmt.src ~leaf:set_param index var; index + 1
     in
     let (_ : int) = List.fold_left set 0 stmt.vars in
     ()
@@ -872,6 +923,7 @@ let emit_dynamic_select_body ~c ~dynamic_infos ~in_module ~with_callback ~sql_pi
   in
 
   let is_blank s = String.equal (String.trim s) "" in
+  let to_literal = output_literal_codecs ~src:stmt.src other_vars in
 
   let rec build_parts acc pending_comma = function
     | [] -> List.rev acc
@@ -907,7 +959,7 @@ let emit_dynamic_select_body ~c ~dynamic_infos ~in_module ~with_callback ~sql_pi
       in
       build_parts (expr :: acc) pending_comma rest
     | (`Choice _ | `Optional _ | `DynamicSelect _ | `SubstIn _ | `DynamicIn _ | `SubstTuple _) as piece :: rest ->
-      let expr = make_sql ~to_literal:make_to_literal ~join_ctors [piece] in
+      let expr = make_sql ~to_literal ~join_ctors [piece] in
       let acc = if pending_comma then expr :: quote "," :: acc else expr :: acc in
       build_parts acc false rest
   in
@@ -920,7 +972,7 @@ let emit_dynamic_select_body ~c ~dynamic_infos ~in_module ~with_callback ~sql_pi
     | Sql.Dynamic (pid, _) :: rest ->
       let di = find_di_by_pid pid in
       split_schema_multi (((List.rev current), Some di) :: acc) [] rest
-    | Attr a :: rest ->
+    | Attr { value = a; _ } :: rest ->
       split_schema_multi acc (a :: current) rest
   in
   let schema_segments = split_schema_multi [] [] stmt.schema in
@@ -974,10 +1026,10 @@ let emit_dynamic_select_body ~c ~dynamic_infos ~in_module ~with_callback ~sql_pi
   in
   let (bind_start, bind_end) = c.c_bind in
 
-  output "%sT.%s db" bind_start (select_func_of_kind stmt.kind);
+  with_src stmt.src ~offset:0 (fun () ->
+    output "%sT.%s db" bind_start (select_func_of_kind stmt.kind));
   output "  %s" (query_expr ~sql:(sprintf "(%s)" sql_expr) q);
-  String.split_on_char '\n' (sprintf "set_params %s%s" full_callback bind_end)
-  |> List.iteri (fun i line -> if i = 0 then output "%s" line else emit_line line)
+  output "set_params %s%s" full_callback bind_end
 
 let emit_dynamic_module_select ~module_kind ~dynamic_infos ~sql_pieces ({ stmt; _ } as q : Query.named) =
   if not (supports_module_kind module_kind stmt) then () else
@@ -992,7 +1044,8 @@ let emit_dynamic_module_select ~module_kind ~dynamic_infos ~sql_pieces ({ stmt; 
     (fun c -> emit_dynamic_select_body ~c ~dynamic_infos ~in_module:true ~with_callback ~sql_pieces q)
 
 let emit_sql_with_subst subst (stmt : Query.t) sql_pieces =
-  let sql = make_sql ~to_literal:make_to_literal ~join_ctors:(join_ctors_of_vars stmt.vars) sql_pieces in
+  let to_literal = output_literal_codecs ~src:stmt.src stmt.vars in
+  let sql = make_sql ~to_literal ~join_ctors:(join_ctors_of_vars stmt.vars) sql_pieces in
   match subst with
   | [] -> sql
   | vars ->
@@ -1009,7 +1062,7 @@ let emit_sql_with_subst subst (stmt : Query.t) sql_pieces =
     output "in";
     "__sqlgg_sql"
 
-let generate_stmt ~return_expr ~module_kind index ({ stmt; _ } as q : Query.named) =
+let generate_stmt ~return_expr ~module_kind ({ stmt; _ } as q : Query.named) =
   if not (supports_module_kind module_kind stmt) then () else
   gen_func ~dynamic_infos:[] ~module_kind q @@ fun c ->
   let empty_exec_result =
@@ -1017,7 +1070,7 @@ let generate_stmt ~return_expr ~module_kind index ({ stmt; _ } as q : Query.name
   in
   if Props.has Noop stmt.props then begin
     output "ignore db;";
-    output "%s" empty_exec_result
+    with_src stmt.src ~offset:0 (fun () -> output "%s" empty_exec_result)
   end else
   let sql_pieces = Gen.get_sql q in
   let sql = emit_sql_with_subst (Props.substs stmt.props) stmt sql_pieces in
@@ -1027,11 +1080,11 @@ let generate_stmt ~return_expr ~module_kind index ({ stmt; _ } as q : Query.name
     | _ ->
       select_func_of_kind stmt.kind,
       match module_kind, stmt.kind with
-      | (`Direct | `Fold | `List), Stmt.Select (`Zero_one | `One) -> output_select1_cb index stmt.schema
-      | _ -> output_schema_binder_labeled index stmt.schema
+      | (`Direct | `Fold | `List), Stmt.Select (`Zero_one | `One) -> output_select1_cb ~src:stmt.src stmt.schema
+      | _ -> output_schema_binder_labeled ~src:stmt.src stmt.schema
   in
   let unprepared = can_execute_unprepared stmt in
-  let params_binder_name = if unprepared then "" else output_params_binder index stmt.vars in
+  let params_binder_name = if unprepared then "" else output_params_binder ~src:stmt.src stmt.vars in
   c.c_init ();
   let callback =
     c.c_callback
@@ -1046,7 +1099,8 @@ let generate_stmt ~return_expr ~module_kind index ({ stmt; _ } as q : Query.name
     else
       sprintf "T.%s db %s %s %s%s" func (query_expr ~sql q) params_binder_name callback bind_end
   in
-  output "%s%s" bind (guard_empty_insertion sql_pieces ~empty:empty_exec_result exec)
+  with_src stmt.src ~offset:0 (fun () ->
+    output "%s%s" bind (guard_empty_insertion sql_pieces ~empty:empty_exec_result exec))
 
 let sanitize_to_variant_name s =
   let normalized =
@@ -1101,7 +1155,7 @@ let generate_enum_modules stmts =
   let schema_columns_to_enums schema_cols =
     let attr_enum attr = option_list (enum_unless_codec codec_get_column attr.domain attr.meta) in
     List.concat_map (function
-      | Sql.Attr attr -> attr_enum attr
+      | Sql.Attr { value = attr; _ } -> attr_enum attr
       | Dynamic (_, fields) -> List.concat_map (fun f -> attr_enum f.Sql.field_attr) fields
     ) schema_cols
   in
@@ -1193,10 +1247,6 @@ let generate_dynamic_select_modules stmts =
       emit_module module_name (fun () ->
         let emit_field { field_name; field_args; field_schema; field_ctor } sql =
           let read_body = sprintf "(fun row idx -> (%s, idx + 1))" (format_get_column ~row:"row" ~idx:"idx" field_schema.Sql.field_attr) in
-          let column_body = match field_ctor with
-            | Sql.Verbatim (_, v) -> quote v
-            | _ -> make_sql ~to_literal:make_to_literal ~join_ctors sql
-          in
           let count_expr = eval_count_params field_args in
           let set_helper_name = sprintf "_set_%s" field_name in
           begin match names_of_vars field_args with
@@ -1208,17 +1258,24 @@ let generate_dynamic_select_modules stmts =
               if field_args <> [] && has_set_params field_args then begin
                 output "let %s p =" set_helper_name;
                 indented (fun () ->
-                  List.iteri (set_var ~leaf:set_param) field_args;
+                  List.iteri (set_var ~src:stmt.src ~leaf:set_param) field_args;
                   output "()");
                 output "in";
                 set_helper_name
               end else
                 "(fun _p -> ())"
             in
+            let column_body = match field_ctor with
+              | Sql.Verbatim (_, v) -> quote v
+              | Sql.Simple _ ->
+                make_sql ~to_literal:(output_literal_codecs ~src:stmt.src field_args) ~join_ctors sql
+            in
             output "{";
             indented (fun () ->
               output "set = %s;" set_ref;
-              output "read = %s;" read_body;
+              with_codec_src stmt.src ~offset:(fst field_schema.Sql.field_id.pos)
+                (codec_get_column field_schema.Sql.field_attr.meta)
+                (fun () -> output "read = %s;" read_body);
               output "column = %s;" column_body;
               output "count = %s;" count_expr;
               output "deps = %s;" (deps_of_field field_schema));
@@ -1226,7 +1283,7 @@ let generate_dynamic_select_modules stmts =
         in
         emit_cols_module ~brand_decl
           ~field_names:(List.map (fun f -> f.field_name) fields)
-          (fun () -> with_src stmt.src (fun () -> List.iter2 emit_field fields field_sqls));
+          (fun () -> List.iter2 emit_field fields field_sqls);
 
         if single_di then begin
           empty_line ();
@@ -1238,10 +1295,10 @@ let generate_dynamic_select_modules stmts =
     )
   ) stmts
 
-let generate_stmt_wrapper ~return_expr ~module_kind index ({ stmt; _ } as q : Query.named) =
+let generate_stmt_wrapper ~return_expr ~module_kind ({ stmt; _ } as q : Query.named) =
   let dynamic_infos = get_all_dynamic_select_infos q in
   match dynamic_infos with
-  | [] -> generate_stmt ~return_expr ~module_kind index q
+  | [] -> generate_stmt ~return_expr ~module_kind q
   | [_] -> ()
   | _ :: _ :: _ ->
     if supports_module_kind module_kind stmt then
@@ -1258,7 +1315,7 @@ let generate_direct_body ~io stmts =
   generate_enum_modules stmts;
   generate_dynamic_select_modules stmts;
   empty_line ();
-  List.iteri (generate_stmt_wrapper ~return_expr ~module_kind:`Direct) stmts
+  List.iter (generate_stmt_wrapper ~return_expr ~module_kind:`Direct) stmts
 
 type 'migration migration_output =
   | Function_list of 'migration list
@@ -1295,7 +1352,7 @@ let generate ~gen_io ~migrations name stmts =
   |> List.iteri (fun i module_kind ->
     if i > 0 then output "";
     emit_module_annotated (module_kind_name module_kind) (fun () ->
-      List.iteri
+      List.iter
         (generate_stmt_wrapper
            ~return_expr:(if typed_plan then "T.IO.return" else "IO.return")
            ~module_kind)

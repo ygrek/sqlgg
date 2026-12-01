@@ -30,6 +30,41 @@ Without `-params` the mode follows `-dialect`: MySQL, TiDB and SQLite use `unnam
 
 Prints one JSON document with what the built-in generators receive, for a generator written in another language: every query with its function name, result columns, parameters and statement kind; an SQL template that keeps parameters as `Bind` nodes and choices, `IN` lists and dynamic selects as nested nodes; the table catalog; the dialect and the `-params` mode. `-json-schema` prints its JSON Schema.
 
+Offsets in `pos` index into comment-stripped `sql`; `src.line_starts` gives the `sql` offsets of lines after `src.line` (line = `src.line` + count of entries `<= offset`). For parameters inside a `SharedVarsGroup`, use the group's `pos` (`pos` inside the group refers to the reused query).
+
+## `-line-directives`
+
+Emits `# <line> "<file.sql>"` directives in `-gen caml` / `-gen caml_io` output so compiler errors point to `.sql` sources:
+
+- query execution call → first line of the SQL statement;
+- [user codecs](./sql/metadata.md) → parameter line (`&name` for [reusable queries](./sql/cte.md)) or result column line (the line of `*` for the columns it expands to, the first SELECT of a `UNION`);
+- function definitions and the rest of the module keep `.ml` line numbers (`<input.sql>.ml` by default, or `-line-directives-file <file>`), so Merlin go-to-definition lands on the generated `.ml`.
+
+Error `characters` still refer to the `.ml` line (directives carry no column), and opening the generated `.ml` itself in an editor may show misplaced Merlin diagnostics on mapped lines.
+
+Input `# <line> "<file>"` directives are honored too (including `dune`'s `copy_files#`). Stdin (`-`) requires `-line-directives-file` and a leading `# 1 "<file.sql>"`:
+
+```bash
+(echo '# 1 "queries.sql"'; sed "s/%table%/users/" queries.sql) \
+  | sqlgg -gen caml -line-directives -line-directives-file sql_users.ml - > sql_users.ml
+```
+
+### With dune
+
+Run `sqlgg` from `%{workspace_root}` so paths in directives are workspace-relative:
+
+```lisp
+(rule
+ (target sql_queries.ml)
+ (action
+  (chdir %{workspace_root}
+   (with-stdout-to %{target}
+    (run sqlgg -gen none %{dep:schema.sql} -gen caml
+         -line-directives -line-directives-file %{target} %{dep:queries.sql})))))
+```
+
+For [migrations](./migrations.md), pass the source log via `-migrations-file` (`--migrations`) and write the updated log with `-migrations-output` (`--migrations-output`) instead of copying into `_build`.
+
 ## `sqlgg ir`
 
 ```text

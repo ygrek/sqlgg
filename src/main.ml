@@ -135,17 +135,13 @@ let prepare_statements text =
   |> List.map Statements.strip_comments
 
 let src_of_statement ~file (stmt : Statements.t) =
-  { Query.file = Stdlib.Option.value stmt.src.file ~default:file; line = stmt.src.line }
+  { Query.file = Option.default file stmt.src.file;
+    line = stmt.src.line;
+    line_starts = stmt.line_starts }
 
 let get_statements ~file ch =
-  let stamp =
-    match file with
-    | None -> fun _ stmts -> stmts
-    | Some file ->
-      let file_prop = Props.File (Filename.basename file) in
-      fun stmt stmts ->
-        let src = Some (src_of_statement ~file stmt) in
-        List.map (fun (q : Query.t) -> { q with props = file_prop :: q.props; src }) stmts
+  let file_props =
+    Option.map_default (fun file -> [ Props.File (Filename.basename file) ]) [] file
   in
   prepare_statements (In_channel.input_all ch)
   |> List.concat_map (fun (stmt : Statements.t) ->
@@ -154,7 +150,12 @@ let get_statements ~file ch =
     | first :: _ as stmts ->
       if not (Sql.Schema.is_unique (Sql.schema_of_columns first.schema)) then
         Printf.eprintf "Warning: this SQL statement will produce rowset with duplicate column names:\n%s\n" stmt.text;
-      stamp stmt stmts)
+      let src =
+        match stmt.src.file, file with
+        | Some file, _ | None, Some file -> Some (src_of_statement ~file stmt)
+        | None, None -> None
+      in
+      List.map (fun (q : Query.t) -> { q with props = file_props @ q.props; src }) stmts)
 
 let replay_statement stmt =
   let (_ : Query.t option) = executable stmt in

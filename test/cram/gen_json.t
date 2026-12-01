@@ -25,19 +25,25 @@ picks its own placeholder syntax:
             [
               "Attr",
               {
-                "name": "id",
-                "domain": { "t": "Int", "nullability": "Strict" },
-                "extra": [ "PrimaryKey", "NotNull" ],
-                "meta": {}
+                "value": {
+                  "name": "id",
+                  "domain": { "t": "Int", "nullability": "Strict" },
+                  "extra": [ "PrimaryKey", "NotNull" ],
+                  "meta": {}
+                },
+                "pos": [ 7, 9 ]
               }
             ],
             [
               "Attr",
               {
-                "name": "name",
-                "domain": { "t": "Text", "nullability": "Strict" },
-                "extra": [],
-                "meta": {}
+                "value": {
+                  "name": "name",
+                  "domain": { "t": "Text", "nullability": "Strict" },
+                  "extra": [],
+                  "meta": {}
+                },
+                "pos": [ 11, 15 ]
               }
             ]
           ],
@@ -70,7 +76,7 @@ picks its own placeholder syntax:
           ],
           "kind": [ "Select", "Zero_one" ],
           "props": [ [ "File", "find.sql" ], [ "Name", "find" ] ],
-          "src": { "file": "find.sql", "line": 2 }
+          "src": { "file": "find.sql", "line": 2, "line_starts": [] }
         },
         "template": [
           [ "Text", "SELECT id, name FROM users WHERE id = " ],
@@ -170,13 +176,31 @@ A noparse statement is kept verbatim:
           "vars": [],
           "kind": "Other",
           "props": [ [ "File", "raw.sql" ], [ "Name", "raw" ], "Noparse" ],
-          "src": { "file": "raw.sql", "line": 3 }
+          "src": { "file": "raw.sql", "line": 3, "line_starts": [] }
         },
         "template": [ [ "Text", "SELECT whatever(1)" ] ]
       }
     ],
     "tables": []
   }
+
+`src.line_starts` gives the `sql` offsets of lines after `src.line` (`@id` at 37
+has 3 entries `<= 37`, so line 2 + 3 = 5; the `name` column at 7 has none, so
+line 2):
+
+  $ cat > lines.sql <<'SQL'
+  > -- @spread
+  > SELECT name -- the only column
+  >   FROM users
+  > -- by key
+  >  WHERE id = @id
+  >  ORDER BY name;
+  > SQL
+  $ sqlgg -open schema.sql -gen json lines.sql | grep -o '"sql":"[^"]*"\|"src":{[^}]*}\|"pos":[^}]*' | sort -u
+  "pos":[37,40]
+  "pos":[7,11]
+  "sql":"SELECT name   FROM users\n WHERE id = @id\n ORDER BY name"
+  "src":{"file":"lines.sql","line":2,"line_starts":[12,25,25,41]}
 
 Only the statements a generator would get are emitted: reusable queries are
 dropped, dynamic_select=both adds the static companion, -category filters:

@@ -430,9 +430,9 @@ let parse_args () =
       "-dynamic-select", Arg.Set Sqlgg_config.dynamic_select,
         " Generate static and dynamic version for every SELECT (dynamic allows to pick columns per call)";
       "-line-directives", Arg.Set emit_line_directives,
-        " Emit `# <line> \"<file.sql>\"` directives so that OCaml and merlin report errors in a generated query function on the line the query starts at (caml/caml_io only)";
+        " Emit `# <line> \"<file.sql>\"` directives for queries and user codecs (caml/caml_io only)";
       "-line-directives-file", Arg.String (fun s -> line_directives_file := Some s),
-        "<file> Name of the generated file, used by -line-directives to hand numbering back to it outside of query functions (default: <input.sql>.ml for a single input file; required with several input files and with -migrate)";
+        "<file> Generated .ml path for -line-directives (default: <input.sql>.ml; required with several inputs, stdin, or -migrate)";
       "-", Arg.Unit (fun () -> work "-"), " Read sql from stdin";
       "-json-schema", Arg.Unit (print_json_schema Query.document_jsonschema),
         " Print the JSON Schema of -gen json output and exit";
@@ -513,18 +513,20 @@ let parse_args () =
   in
   Arg.parse args work usage_msg;
   if Array.length Sys.argv = 1 then show_help ();
-  Gen.line_directives :=
-    (match !emit_line_directives, !line_directives_file with
-     | false, None -> None
-     | false, Some _ -> fatal "-line-directives-file requires -line-directives"
-     | true, Some generated_file -> Some generated_file
-     | true, None ->
-       match !migrate_mode, List.filter (fun f -> f <> "-") !input_files with
-       | true, _ -> fatal "-line-directives with -migrate requires -line-directives-file"
-       | false, [] -> None
-       | false, [ input ] -> Some (input ^ ".ml")
-       | false, _ :: _ :: _ ->
-         fatal "-line-directives with several input files requires -line-directives-file");
+  begin match !emit_line_directives, !line_directives_file with
+  | false, None -> ()
+  | false, Some _ -> fatal "-line-directives-file requires -line-directives"
+  | true, Some generated_file -> Gen.enable_line_directives generated_file
+  | true, None ->
+    match !migrate_mode, !input_files with
+    | true, _ -> fatal "-line-directives with -migrate requires -line-directives-file"
+    | false, [] -> ()
+    | false, inputs when List.mem "-" inputs ->
+      fatal "-line-directives with input from stdin requires -line-directives-file"
+    | false, [ input ] -> Gen.enable_line_directives (input ^ ".ml")
+    | false, _ :: _ :: _ ->
+      fatal "-line-directives with several input files requires -line-directives-file"
+  end;
   if !max_id_length > Sqlgg_migrations.Migration_id.max_length then
     fatal "-max-migration-id-length %d is above %d, the width of the migration id column"
       !max_id_length Sqlgg_migrations.Migration_id.max_length;
@@ -757,6 +759,13 @@ let run_generate ({ output; name; inputs } : gen_args) =
   | [] -> ()
   | results ->
     fail_on_errors "Errors encountered, no code generated";
+    begin match output, !Gen.line_directives with
+    | Some (Lang (Caml | Caml_io)), Some _ ->
+      if List.exists (List.exists (fun (stmt : Query.t) -> Option.is_none stmt.src)) results then
+        fatal "-line-directives with stdin requires a leading `# 1 \"queries.sql\"` directive"
+    | Some (Lang (Caml | Caml_io)), None
+    | (None | Some (Sql_ddl | Lang (Cxx | Xml | Json | Java | CSharp))), _ -> ()
+    end;
     generate ~output ~name results
 
 let run_ir () =
@@ -862,10 +871,10 @@ let run_migrations () =
     match destination with
     | Migrations_command.Stdout -> generate ()
     | Migrations_command.File { filename; line_directives } ->
-      Gen.line_directives :=
-        (match line_directives with
-         | Migrations_command.Omit_line_directives -> None
-         | Migrations_command.Emit_line_directives -> Some filename);
+      begin match line_directives with
+      | Migrations_command.Omit_line_directives -> ()
+      | Migrations_command.Emit_line_directives -> Gen.enable_line_directives filename
+      end;
       let generated = Gen.capture generate in
       try Std.output_file ~filename ~text:generated
       with Sys_error message -> bad_input "cannot write %s: %s" filename message
