@@ -9,6 +9,7 @@ type t = {
   props : Props.t list;
   pos : Sql.Pos.t;
   src : src;
+  line_starts : int list;
   metadata : (int * metadata) list;
   comments : Sql.Pos.t list;
   errors : (Sql.Pos.t * string) list;
@@ -106,10 +107,16 @@ let split text =
   let comment stmt pos = { stmt with comments = pos :: stmt.comments } in
   let block_of_acc stmt =
     let rebase (start, stop) = start - stmt.start, stop - stmt.start in
+    let line_starts =
+      let first_line = Line_index.line index stmt.start in
+      List.init (Line_index.line index stmt.end_ - first_line) (fun following ->
+        Line_index.offset index ~line:(first_line + following + 1) ~character:0 - stmt.start)
+    in
     { text = String.sub text stmt.start (stmt.end_ - stmt.start);
       props = stmt.props;
       pos = (stmt.start, stmt.end_);
       src = stmt.src;
+      line_starts;
       metadata = List.rev stmt.metadata;
       comments = List.rev_map rebase (List.filter (fun (_, stop) -> stop <= stmt.end_) stmt.comments);
       errors = List.rev stmt.errors }
@@ -193,12 +200,15 @@ let strip_comments (stmt : t) =
           in
           if stop <= offset then
             n + stop - start - separator_length
+          else if start < offset then
+            n + offset - start
           else
             n)
         0 stmt.comments
     in
     { stmt with
       text;
+      line_starts = List.map (fun offset -> offset - removed_before offset) stmt.line_starts;
       metadata =
         List.map
           (fun (offset, props) -> offset - removed_before offset, props)

@@ -81,6 +81,7 @@ let make (document : Document.t) offset =
           pos = (start, start + String.length hole);
           src = { file = None; line = Line_index.line (Line_index.make text) start + 1 };
           props = [];
+          line_starts = [];
           metadata = [];
           comments = [];
           errors = [] }

@@ -142,7 +142,7 @@ let expand ~loc ~statement (query : Query.named) =
         fun sqlgg__binder ->
           [%e
             parsed
-              (Gen.capture (fun () -> List.iteri (Gen_caml.set_var ~leaf:bind) bound))]]
+              (Gen.capture (fun () -> List.iteri (Gen_caml.set_var ~src:query.stmt.src ~leaf:bind) bound))]]
   in
   let result =
     let open Ast_builder.Default in
@@ -151,7 +151,7 @@ let expand ~loc ~statement (query : Query.named) =
         (fun index column ->
           let name = Printf.sprintf "x%d" (index + 1) in
           match column with
-          | Sqlgg.Sql.Attr attr ->
+          | Sqlgg.Sql.Attr { value = attr; _ } ->
             let nullable = Sqlgg.Sql.Type.is_nullable attr.domain in
             let ty representation scalar =
               if nullable then [%expr Sqlgg_request.Optional ([%e representation], [%e scalar])]

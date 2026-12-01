@@ -105,7 +105,7 @@ let generate_code index ({ name; stmt; _ } as q : Query.named) =
    output "PreparedStatement pstmt_%s;" name;
    empty_line ();
    let schema = List.concat_map (function
-    | Sql.Attr attr -> [attr]
+    | Sql.Attr { value = attr; _ } -> [attr]
     | Dynamic _ -> failwith "Dynamic columns not supported in java") stmt.schema in
    let schema_binder_name = output_schema_binder name index schema in
    let result = match schema_binder_name with None -> [] | Some name -> ["result",name] in

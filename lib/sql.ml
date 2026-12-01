@@ -1319,22 +1319,22 @@ type 'attr dynamic_field = {
 [@@deriving show, eq, json, jsonschema]
 
 type schema_column_with_sources =
-  | AttrWithSources of table_name Schema.Source.Attr.t
+  | AttrWithSources of table_name Schema.Source.Attr.t located
   | DynamicWithSources of param_id * table_name Schema.Source.Attr.t dynamic_field list
   [@@deriving show]
 
 type schema_column =
-  | Attr of attr
+  | Attr of attr located
   | Dynamic of param_id * attr dynamic_field list
   [@@deriving show, eq, json, jsonschema]
 
 let schema_of_columns : schema_column list -> schema =
   List.concat_map (function
-    | Attr attr -> [attr]
+    | Attr { value; _ } -> [value]
     | Dynamic (_, l) -> List.map (fun f -> f.field_attr) l)
 
 let drop_sources : schema_column_with_sources -> schema_column = function
-  | AttrWithSources { attr; _ } -> Attr attr
+  | AttrWithSources { value = { attr; _ }; pos } -> Attr { value = attr; pos }
   | DynamicWithSources (p, l) ->
     Dynamic (p, List.map (fun { field_id; field_attr = { Schema.Source.Attr.attr; _ }; join_deps } ->
       { field_id; field_attr = attr; join_deps }) l)

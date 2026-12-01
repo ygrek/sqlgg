@@ -7,8 +7,12 @@ open Jsonkit.Primitives
 type src = {
   file : string;
   line : int;
+  line_starts : int list;
 }
 [@@deriving json, jsonschema]
+
+let line_at { line; line_starts; _ } offset =
+  List.fold_left (fun line start -> if start <= offset then line + 1 else line) line line_starts
 
 type t = {
   sql : string;

@@ -168,7 +168,7 @@ let make_stmt index ({ name; stmt; _ } as q : Query.named) =
    struct_params name ["stmt","typename Traits::statement"] (fun () ->
     func "" name ["db","typename Traits::connection"] ~tail:(sprintf ": stmt(db,SQLGG_STR(%s))" sql) identity;
    let schema = List.concat_map (function
-    | Sql.Attr attr -> [attr]
+    | Sql.Attr { value = attr; _ } -> [attr]
     | Dynamic _ -> failwith "Dynamic columns not supported in cxx") stmt.schema in
    let schema_binder_name = output_schema_binder index schema in
    let params_binder_name = output_params_binder index params in
