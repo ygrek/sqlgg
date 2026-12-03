@@ -53,19 +53,25 @@ Types that depend on the relation chosen can only be result columns and named pa
   At : ?
   name this parameter, its type depends on a relation slot
 
-A statement with several slots has to type-check while they are all open:
+A statement is typed once, the columns of its slots left open, however many slots it has:
+the same is rejected with one slot or with several:
 
   $ check 'SELECT COUNT(1) FROM (SELECT a.id FROM @a AS a WHERE (a.id, a.name) IN @pairs) t WHERE EXISTS (SELECT 1 FROM @b AS b WHERE b.id = t.id);'
-  At : @a
-  Failure("with several relation slots the statement has to type-check before any relation is chosen: If you need to have a field as parameter in the left part you should specify a type")
+  At : @pairs
+  the type of the values of this list depends on a relation slot, not supported yet
 
-With several slots a subquery cannot return a column of a slot: what the column is compared with
-outside of the subquery would not be expected of the slot. Inside the subquery it is:
+A column of a slot returned by a subquery is still a column of the slot, what it is compared with
+outside of the subquery is asked of the relation chosen:
 
   $ check 'SELECT COUNT(1) FROM @a AS a WHERE a.id IN (SELECT b.id FROM @b AS b);'
-  At : @a
-  Failure("with several relation slots the statement has to type-check before any relation is chosen: the type of a subquery column depends on a relation slot")
   $ check 'SELECT COUNT(1) FROM @a AS a WHERE EXISTS (SELECT 1 FROM @b AS b WHERE b.id = a.id);'
+
+A column referenced without a table must not be a column of the relation chosen, such relations are not offered:
+
+  $ printf 'SELECT s.id, msg FROM logs JOIN @s AS s ON s.id IS NOT NULL;\n' > q.sql
+  $ sqlgg -no-header -gen none ddl.sql -gen caml q.sql | grep -o 'let table_[a-z]*' | sort -u
+  let table_tags
+  let table_users
 
 The relation is an argument of the whole statement, a slot cannot be in a part of it that is there or not at runtime:
 
@@ -94,17 +100,17 @@ Only the OCaml generators support relation slots:
 Relation names that are not plain identifiers are quoted for the dialect, quotes inside them are doubled:
 
   $ printf 'CREATE TABLE `odd``name` (id INT NOT NULL);\nCREATE TABLE `order` (id INT NOT NULL);\n' > quoted.sql
-  $ sqlgg -no-header -gen none quoted.sql -gen caml q.sql | grep -o 'Table_[a-z_]* -> ".*' | sort -u
-  Table_odd_name -> "`odd``name`"
-  Table_order -> "`order`"
-  $ sqlgg -no-header -dialect sqlite -gen none quoted.sql -gen caml q.sql | grep -o 'Table_[a-z_]* -> ".*' | sort -u
-  Table_odd_name -> "\"odd`name\""
-  Table_order -> "\"order\""
+  $ sqlgg -no-header -gen none quoted.sql -gen caml q.sql | grep -o 'sql = ".*' | sort -u
+  sql = "`odd``name`";
+  sql = "`order`";
+  $ sqlgg -no-header -dialect sqlite -gen none quoted.sql -gen caml q.sql | grep -o 'sql = ".*' | sort -u
+  sql = "\"odd`name\"";
+  sql = "\"order\"";
 
 Two enums are the same SQL kind for two slots only if they have the same values, however the values are spelled:
 
   $ printf "CREATE TABLE one (v ENUM('a_b','c') NOT NULL);\nCREATE TABLE two (v ENUM('a','b_c') NOT NULL);\n" > enums.sql
   $ printf 'SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.v = r.v;\n' > q.sql
-  $ sqlgg -no-header -gen none enums.sql -gen caml q.sql | grep -o 'val table_[a-z]* : .*' | sort -u
-  val table_one : [ `Enum_a_5fb__c ] t
-  val table_two : [ `Enum_a__b_5fc ] t
+  $ sqlgg -no-header -gen none enums.sql -gen caml q.sql | grep -o 'let table_[a-z]* : .*' | sort -u
+  let table_one : [ `Enum_a_5fb__c ] t =
+  let table_two : [ `Enum_a__b_5fc ] t =

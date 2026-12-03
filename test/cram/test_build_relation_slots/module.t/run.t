@@ -22,19 +22,21 @@ parameters the same way.
   $ ocamlfind ocamlc -package sqlgg.traits -i q.ml | sed -n "/module Count_by_id/,/ id:'i0/p"
         module Count_by_id :
           sig
-            module Source :
+            module Sqlgg_slot_source :
               sig
-                type _ t = private
-                    Table_users : User_id.t t
-                  | Table_orders : Order_id.t t
-                  | Query_orders_of : User_id.t -> Order_id.t t
+                type 'i0 t = {
+                  sql : string;
+                  count : int;
+                  set : T.params -> unit;
+                  bind_id : T.params -> 'i0 -> unit;
+                }
                 val table_users : User_id.t t
                 val table_orders : Order_id.t t
                 val query_orders_of : user_id:User_id.t -> Order_id.t t
               end
             val select :
               [> `RO ] T.connection ->
-              source:'i0 Source.t -> id:'i0 -> T.Types.Int.t
+              source:'i0 Sqlgg_slot_source.t -> id:'i0 -> T.Types.Int.t
 
 An id of orders is not an id of users:
 
@@ -47,8 +49,21 @@ An id of orders is not an id of users:
   $ OCAML_COLOR=never ocamlfind ocamlc -package sqlgg.traits -c wrong.ml 2>&1 | tr -s ' \n' ' ' | grep -o 'has type Order_id.t but an expression was expected of type User_id.t'
   has type Order_id.t but an expression was expected of type User_id.t
 
-A codec given without module= has no type to name:
+A value made of a column of the slot and of another column keeps a module when the two columns
+agree on it, as it does with a table:
+
+  $ printf -- '-- @owner\nSELECT COALESCE(s.id, o.user_id) AS x FROM orders o, @s AS s;\n' >> q.sql
+  $ sqlgg -no-header -gen caml -params unnamed -dialect mysql q.sql | sed -n '/module Owner/,/let select/p' | grep -oE 'let (table|query)_[a-z_]+|get_0 = .*'
+  let table_users
+  get_0 = (fun row idx -> User_id.get_column (T.get_column_int64 row idx));
+  let table_orders
+  get_0 = (fun row idx -> T.get_column_Int row idx);
+  let query_orders_of
+  get_0 = (fun row idx -> T.get_column_Int row idx);
+
+A codec given without module= is just called, the type it gives is inferred:
 
   $ printf 'CREATE TABLE a (\n-- [sqlgg] get_column=Codec.read\nid INT NOT NULL);\nCREATE TABLE b (id TEXT NOT NULL);\nSELECT s.id FROM @s AS s;\n' > q.sql
-  $ sqlgg -no-header -gen caml q.sql 2>&1 >/dev/null | grep exception | sed 's/^Fatal error: exception //'
-  Failure("column id depends on a relation slot and has a codec without module=, its type is not known")
+  $ sqlgg -no-header -gen caml q.sql | grep -o 'get_0 = .*' | sort -u
+  get_0 = (fun row idx -> Codec.read (T.get_column_int64 row idx));
+  get_0 = (fun row idx -> T.get_column_Text row idx);

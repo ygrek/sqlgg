@@ -56,6 +56,11 @@ struct
 
   type decimal = { precision: int option; scale: int option } [@@deriving eq, show{with_path=false}, json, jsonschema]
 
+  (** A relation slot ([FROM @slot AS alias]) is a row variable: an open row of columns, instantiated by the relation
+      chosen for it. This is a field of that row, the column of that name. *)
+  type row_field = { slot : string; column : string }
+    [@@deriving eq, ord, hash, show{with_path=false}, json, jsonschema]
+
   type kind =
     | Int
     | UInt64
@@ -72,6 +77,7 @@ struct
     | One_or_all
     | Json
     | Any (* FIXME - Top and Bottom ? *)
+    | Row_field of row_field (** the kind the field has once its row is instantiated *)
     [@@deriving eq, show{with_path=false}, json, jsonschema] [@@compact_variants]
     (* TODO NULL is currently typed as Any? which actually is a misnormer *)
 
@@ -82,12 +88,16 @@ struct
       | Decimal { precision = Some p; scale = Some s } -> sprintf "Decimal(%d,%d)" p s
       | Decimal { precision = Some p; scale = None } -> sprintf "Decimal(%d)" p
       | Decimal _ -> "Decimal"
+      | Row_field { slot; column } -> sprintf "@%s.%s" slot column
       | k -> show_kind k
 
   type nullability =
   | Nullable (** can be NULL *)
   | Strict (** cannot be NULL *)
   | Depends (** unknown, to be determined *)
+  | Nullable_as of row_field list
+    (** as these columns of relation slots are: NULL when one of them is, in the relations chosen.
+        [s.price * s.qty] is [Nullable_as [s.price; s.qty]]. Sorted, without duplicates. *)
   [@@deriving eq, show{with_path=false}, json, jsonschema] [@@compact_variants]
 
   type t = { t : kind; nullability : nullability; }[@@deriving eq, show{with_path=false}, json, jsonschema]
@@ -108,7 +118,8 @@ struct
 
   let (=) : t -> t -> bool = equal
 
-  let show { t; nullability; } = show_kind t ^ (match nullability with Nullable -> "?" | Depends -> "??" | Strict -> "")
+  let show { t; nullability; } =
+    show_kind t ^ (match nullability with Nullable -> "?" | Depends -> "??" | Strict -> "" | Nullable_as _ -> "?@")
   let _ = pp
   let pp pf t = Format.pp_print_string pf (show t)
 
@@ -217,6 +228,21 @@ struct
     | _ -> `No
 
 
+  let nullable_as columns = Nullable_as (List.sort_uniq compare_row_field columns)
+
+  (** NULL when either is. [Nullable_as] names the columns of slots that decide it, so the columns of both
+      are named: [Strict] adds none, and [Nullable] is NULL whatever they are. *)
+  let either_nullable x y =
+    match x, y with
+    | _, Nullable
+    | Nullable, _ -> Nullable
+    | Nullable_as a, Nullable_as b -> nullable_as (a @ b)
+    | (Nullable_as _ as n), (Strict | Depends)
+    | (Strict | Depends), (Nullable_as _ as n) -> n
+    | _, Strict
+    | Strict, _ -> Strict
+    | Depends, Depends -> Depends
+
   let order_nullability x y =
     match x,y with
     | Depends, Depends -> `Equal Depends
@@ -224,17 +250,12 @@ struct
     | Strict, Strict -> `Equal Strict
     | Depends, n
     | n, Depends -> `Equal n (* Order ? *)
+    | Nullable_as _, _
+    | _, Nullable_as _ -> `Equal (either_nullable x y)
     | Strict, Nullable -> `Strict_Nullable
     | Nullable, Strict -> `Nullable_Strict
 
-  let common_nullability = List.fold_left (fun acc t ->
-    match acc, t.nullability with
-    | _, Nullable
-    | Nullable, _ -> Nullable
-    | _, Strict
-    | Strict, _ -> Strict
-    | Depends, Depends -> Depends
-    ) Depends
+  let common_nullability = List.fold_left (fun acc t -> either_nullable acc t.nullability) Depends
 
   let common_nullability l = match common_nullability l with Depends -> Strict | n -> n
   let undepend t nullability = if equal_nullability t.nullability Depends then { t with nullability } else t
@@ -277,6 +298,10 @@ struct
   let common_type = subtype
 
   let has_common_type x y = Option.is_some @@ subtype x y
+
+  (** A field reaches code generation only through a statement whose relation slots were not instantiated *)
+  let uninstantiated_row_field { slot; column } =
+    fail "relation slot @%s is not instantiated, column %s has no type" slot column
 
   type tyvar = Typ of t | Var of int [@@deriving show{with_path=false}, eq, json, jsonschema]
   let string_of_tyvar = function Typ t -> show t | Var i -> sprintf "'%c" (Char.chr @@ Char.code 'a' + i)
@@ -350,6 +375,45 @@ end
 
 type attr = {name : string; domain : Type.t; extra : Constraints.t; meta: Meta.t; }
   [@@deriving eq, show {with_path=false}, json, jsonschema]
+
+(** The type of a column as a value in an expression.
+
+  JSON null (i.e. the literal `null` in a JSON document) is distinct from SQL NULL.
+  - JSON null is an actual value in JSON and can appear inside arrays or objects.
+  - SQL NULL means "no value at all" and causes most JSON functions to return NULL
+    if encountered as an argument (e.g. JSON_ARRAY_APPEND returns NULL if any argument is SQL NULL).
+
+  Standard SQL DDL (e.g. CREATE TABLE) does not allow expressing whether JSON null is allowed
+  for JSON columns — it only covers SQL NULL via NOT NULL constraints.
+
+  To bridge this semantic gap, we introduce a custom meta-attribute `json_null_kind`:
+    - "true" or "auto" → JSON null is allowed (treated as a Nullable domain)
+    - "false"          → JSON null is disallowed (treated as Strict)
+
+  Additionally, if `text_as_json` is set and the underlying type is `Text`,
+  we apply the same logic (since JSON is serialized into text in that case).
+
+  The resulting domain is:
+    - Nullable → JSON null is allowed in values
+    - Strict   → JSON null is rejected during validation
+
+  This impacts how JSON expressions are parsed, validated, and how DDL is generated.
+*)
+let value_domain attr =
+  match Meta.find_opt attr.meta "json_null_kind", Meta.find_opt attr.meta "text_as_json", attr.domain with
+  | v, _, ({ t = Json; nullability } as d)
+  | v, Some "true", ({ t = Text; nullability } as d) ->
+    let nullability = match v, nullability with
+    | Some "false", Type.Strict -> Type.Strict
+    | _ -> Type.Nullable
+    in
+    { Type.t = d.t; nullability; }
+  | _, Some _, _ ->
+    fail "Column %s has text_as_json meta, but its type is not Text" attr.name
+  | Some _, _, _ ->
+    fail "Column %s has json_null_kind meta, but its type is not Json or Text" attr.name
+  | None, _, _ ->
+    attr.domain
 
 let unique_keys schema =
   let keys_of a =

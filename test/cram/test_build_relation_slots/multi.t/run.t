@@ -9,30 +9,32 @@ pair of candidates is enumerated for that.
   $ sed -n '/module Pair/,/module Single/p' multi_api.txt
         module Pair :
           sig
-            module Left_src :
+            module Sqlgg_slot_left_src :
               sig
-                type _ t = private
-                    Table_users : [ `Int ] t
-                  | Table_teams : [ `Int ] t
-                  | Table_tags : [ `Text ] t
+                type 'i0 t = {
+                  sql : string;
+                  count : int;
+                  set : T.params -> unit;
+                }
                 val table_users : [ `Int ] t
                 val table_teams : [ `Int ] t
                 val table_tags : [ `Text ] t
               end
-            module Right_src :
+            module Sqlgg_slot_right_src :
               sig
-                type _ t = private
-                    Table_users : [ `Int ] t
-                  | Table_teams : [ `Int ] t
-                  | Table_tags : [ `Text ] t
+                type 'i0 t = {
+                  sql : string;
+                  count : int;
+                  set : T.params -> unit;
+                }
                 val table_users : [ `Int ] t
                 val table_teams : [ `Int ] t
                 val table_tags : [ `Text ] t
               end
             val select :
               [> `RO ] T.connection ->
-              left_src:'i0 Left_src.t ->
-              right_src:'i0 Right_src.t -> T.Types.Int.t
+              left_src:'i0 Sqlgg_slot_left_src.t ->
+              right_src:'i0 Sqlgg_slot_right_src.t -> T.Types.Int.t
             module Single :
 
 The same slot used twice is one choice; its column type is an index:
@@ -40,12 +42,14 @@ The same slot used twice is one choice; its column type is an index:
   $ sed -n '/module Tree/,/val select/p' multi_api.txt
         module Tree :
           sig
-            module Src :
+            module Sqlgg_slot_src :
               sig
-                type _ t = private
-                    Table_users : T.Types.Int.t t
-                  | Table_teams : T.Types.Int.t t
-                  | Table_tags : T.Types.Text.t t
+                type 'i0 t = {
+                  sql : string;
+                  count : int;
+                  set : T.params -> unit;
+                  get_0 : T.row -> int -> 'i0;
+                }
                 val table_users : T.Types.Int.t t
                 val table_teams : T.Types.Int.t t
                 val table_tags : T.Types.Text.t t
@@ -57,8 +61,11 @@ A slot inside a correlated subquery only accepts relations with the referenced c
   $ sed -n '/module Active/,/val select/p' multi_api.txt
         module Active :
           sig
-            module Ev :
-              sig type t = private Table_events : t val table_events : t end
+            module Sqlgg_slot_ev :
+              sig
+                type t = { sql : string; count : int; set : T.params -> unit; }
+                val table_events : t
+              end
             val select :
   $ ocamlfind ocamlc -package sqlgg.traits -I . -c multi.ml
   $ ocamlfind ocamlc -package unix,sqlgg.traits -I . -linkpkg -o run.exe multi.cmo print_impl.cmo run.ml

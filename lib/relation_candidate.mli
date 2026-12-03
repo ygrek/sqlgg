@@ -6,7 +6,6 @@ type origin =
 type t = private {
   origin : origin;
   builder : string;
-  constructor : string;
 }
 [@@deriving json, jsonschema]
 

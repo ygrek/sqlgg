@@ -8,7 +8,6 @@ type origin =
 type t = {
   origin : origin;
   builder : string;
-  constructor : string;
 }
 [@@deriving to_json, jsonschema]
 
@@ -24,8 +23,7 @@ let make origin =
       | 'A'..'Z' as c -> Char.lowercase_ascii c
       | _ -> '_') raw
   in
-  let builder = prefix ^ normalized in
-  { origin; builder; constructor = String.capitalize_ascii builder }
+  { origin; builder = prefix ^ normalized }
 
 let of_json json =
   let module Stored = struct

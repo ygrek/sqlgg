@@ -21,7 +21,6 @@ type stmt_annotations = {
   expr_types : Type.t located list;
   result_aliases : attr located list;
   select_scopes : select_scope list;
-  relation_uses : Relation_slot.use list;
 }
 
 type signature = {

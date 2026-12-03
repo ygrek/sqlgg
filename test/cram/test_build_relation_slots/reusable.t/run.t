@@ -7,13 +7,9 @@ not to the outer function. Candidates using subst or choices are not offered.
   $ ocamlfind ocamlc -package sqlgg.traits -I . -i reusable.ml | sed -n '/module Pick/,/module Fold/p'
         module Pick :
           sig
-            module Src :
+            module Sqlgg_slot_src :
               sig
-                type t = private
-                    Table_users : t
-                  | Table_archived : t
-                  | Query_active_users : T.Types.Text.t -> t
-                  | Query_recent_users : T.Types.Int.t * T.Types.Text.t -> t
+                type t = { sql : string; count : int; set : T.params -> unit; }
                 val table_users : t
                 val table_archived : t
                 val query_active_users : status:T.Types.Text.t -> t
@@ -23,7 +19,7 @@ not to the outer function. Candidates using subst or choices are not offered.
             val select :
               [> `RO ] T.connection ->
               before:T.Types.Any.t ->
-              src:Src.t ->
+              src:Sqlgg_slot_src.t ->
               after:T.Types.Int.t ->
               (before:T.Types.Any.t -> id:T.Types.Int.t -> unit) -> unit
             module Fold :

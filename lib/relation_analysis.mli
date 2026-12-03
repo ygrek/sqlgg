@@ -1,19 +1,18 @@
+(** A statement typed once, with the columns of its relation slots left open *)
 type 'statement evaluation = {
   statement : 'statement;
   schema : Sql.schema_column list;
   vars : Sql.var list;
   kind : Stmt.kind;
-  uses : Relation_slot.use list;
+  demands : Relation_slot.demand list;
 }
 
 type 'statement t = {
-  evaluation : 'statement evaluation;
+  evaluation : 'statement evaluation;  (** with the first relation of every slot chosen *)
   relation_slots : Relation_slot.t list;
   scope : Sql.table list -> Sql.table list;
+  first_instance : Sql.Type.t -> Sql.Type.t;  (** a type of the statement with the first relation of every slot chosen *)
 }
 
-val run :
-  evaluate:(Relation_slot.binding -> Sql.select_full -> ('statement evaluation, exn) result) ->
-  Sql.select_full ->
-  Relation_slot.Name.t Sql.located * Relation_slot.Name.t Sql.located list ->
-  'statement t
+(** Types the statement once and offers for every slot it has the loaded relations that meet what it asks of the slot *)
+val run : evaluate:(Sql.select_full -> ('statement evaluation, exn) result) -> Sql.select_full -> 'statement t

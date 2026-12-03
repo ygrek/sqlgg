@@ -246,6 +246,6 @@ let make (document : Document.t) offset =
           |> List.of_seq
         in
         List.concat_map role roles @ keywords
-        |> Prelude.unique_by ~equal:String.equal ~hash:Hashtbl.hash ~key:(fun completion -> completion.label)
+        |> Prelude.unique_by ~key:(fun completion -> completion.label)
     in
     replace, completions
