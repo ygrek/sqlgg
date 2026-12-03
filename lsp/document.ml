@@ -248,13 +248,13 @@ let check ~file (stmt : Statements.t) =
     | `Verbatim | `Rejected _ -> []
   in
   let scope =
-    make_scope (target_tables @ src_tbls) table_aliases (List.map fst ctes)
+    make_scope (target_tables @ List.map Syntax.source_table_columns src_tbls) table_aliases (List.map fst ctes)
   in
   let select_scopes =
     List.map (fun (select_scope : Syntax.select_scope) ->
       let scope =
-        make_scope select_scope.src_tbls select_scope.table_aliases
-          select_scope.cte_tables
+        make_scope (List.map Syntax.source_table_columns select_scope.src_tbls)
+          select_scope.table_aliases select_scope.cte_tables
       in
       scope, rebase select_scope.pos)
       annotations.select_scopes

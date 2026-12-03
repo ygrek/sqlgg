@@ -55,6 +55,7 @@ let as_api_type t =
   | One_or_all
   | UInt64
   | Json -> assert false
+  | Row_field column -> Type.uninstantiated_row_field column
 
 let as_lang_type = as_api_type
 

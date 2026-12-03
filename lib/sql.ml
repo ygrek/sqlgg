@@ -6,7 +6,7 @@ open Prelude
 open Jsonkit.Primitives
 
 module Pos = struct
-  type t = int * int [@@deriving show, eq, json, jsonschema]
+  type t = int * int [@@deriving show, eq, ord, json, jsonschema]
 
   let contains (start, stop) offset = offset >= start && offset < stop
   let covers (start, stop) offset = offset >= start && offset <= stop
@@ -56,6 +56,9 @@ struct
 
   type decimal = { precision: int option; scale: int option } [@@deriving eq, show{with_path=false}, json, jsonschema]
 
+  type row_field = { source_parameter : string; column : string }
+    [@@deriving eq, ord, show{with_path=false}, json, jsonschema]
+
   type kind =
     | Int
     | UInt64
@@ -72,6 +75,7 @@ struct
     | One_or_all
     | Json
     | Any (* FIXME - Top and Bottom ? *)
+    | Row_field of row_field
     [@@deriving eq, show{with_path=false}, json, jsonschema] [@@compact_variants]
     (* TODO NULL is currently typed as Any? which actually is a misnormer *)
 
@@ -82,12 +86,14 @@ struct
       | Decimal { precision = Some p; scale = Some s } -> sprintf "Decimal(%d,%d)" p s
       | Decimal { precision = Some p; scale = None } -> sprintf "Decimal(%d)" p
       | Decimal _ -> "Decimal"
+      | Row_field { source_parameter; column } -> sprintf "@%s.%s" source_parameter column
       | k -> show_kind k
 
   type nullability =
   | Nullable (** can be NULL *)
   | Strict (** cannot be NULL *)
   | Depends (** unknown, to be determined *)
+  | Nullable_as of row_field list
   [@@deriving eq, show{with_path=false}, json, jsonschema] [@@compact_variants]
 
   type t = { t : kind; nullability : nullability; }[@@deriving eq, show{with_path=false}, json, jsonschema]
@@ -108,7 +114,8 @@ struct
 
   let (=) : t -> t -> bool = equal
 
-  let show { t; nullability; } = show_kind t ^ (match nullability with Nullable -> "?" | Depends -> "??" | Strict -> "")
+  let show { t; nullability; } =
+    show_kind t ^ (match nullability with Nullable -> "?" | Depends -> "??" | Strict -> "" | Nullable_as _ -> "?@")
   let _ = pp
   let pp pf t = Format.pp_print_string pf (show t)
 
@@ -217,37 +224,49 @@ struct
     | _ -> `No
 
 
-  let order_nullability x y =
-    match x,y with
-    | Depends, Depends -> `Equal Depends
-    | Nullable, Nullable -> `Equal Nullable
-    | Strict, Strict -> `Equal Strict
-    | Depends, n
-    | n, Depends -> `Equal n (* Order ? *)
-    | Strict, Nullable -> `Strict_Nullable
-    | Nullable, Strict -> `Nullable_Strict
+  let nullable_as columns = Nullable_as (List.sort_uniq compare_row_field columns)
 
-  let common_nullability = List.fold_left (fun acc t ->
-    match acc, t.nullability with
+  let nullable_as_fields { nullability; t = _ } =
+    match nullability with
+    | Nullable_as fields -> fields
+    | Nullable | Strict | Depends -> []
+
+  let row_field_of_kind = function
+    | Row_field field -> Some field
+    | Int | UInt64 | Text | Blob | Float | Bool | Datetime | Decimal _ | Union _ | StringLiteral _
+    | FloatingLiteral _ | Json_path | One_or_all | Json | Any -> None
+
+  let either_nullable x y =
+    match x, y with
     | _, Nullable
     | Nullable, _ -> Nullable
+    | Nullable_as a, Nullable_as b -> nullable_as (a @ b)
+    | (Nullable_as _ as n), (Strict | Depends)
+    | (Strict | Depends), (Nullable_as _ as n) -> n
     | _, Strict
     | Strict, _ -> Strict
     | Depends, Depends -> Depends
-    ) Depends
+
+  let order_nullability x y =
+    match x,y with
+    | Strict, Nullable -> `Strict_Nullable
+    | Nullable, Strict -> `Nullable_Strict
+    | _ -> `Equal (either_nullable x y)
+
+  let common_nullability = List.fold_left (fun acc t -> either_nullable acc t.nullability) Depends
 
   let common_nullability l = match common_nullability l with Depends -> Strict | n -> n
   let undepend t nullability = if equal_nullability t.nullability Depends then { t with nullability } else t
 
   let common_type_ order x y =
-    match order_nullability x.nullability y.nullability, order_kind x.t y.t with
-    | _, `No -> None
-    | `Equal nullability, `Order pair -> `CommonType pair |> order |> Option.map (fun t -> { t = t; nullability })
-    | `Equal nullability, `Equal -> Some { x with nullability }
-    | (`Nullable_Strict|`Strict_Nullable), `Equal -> Some (nullable x.t) (* FIXME need nullability order? *)
-    | (`Nullable_Strict|`Strict_Nullable), `Order pair -> `CommonType pair |> order |> Option.map nullable
-    | `Equal nullability, `StringLiteralUnion t -> `StringLiteralUnion t |> order |> Option.map (fun t -> { t = t; nullability })
-    | (`Nullable_Strict | `Strict_Nullable), `StringLiteralUnion t -> `StringLiteralUnion t |> order |> Option.map nullable
+    let kind =
+      match order_kind x.t y.t with
+      | `No -> None
+      | `Equal -> Some x.t
+      | `Order pair -> order (`CommonType pair)
+      | `StringLiteralUnion t -> order (`StringLiteralUnion t)
+    in
+    Option.map (fun t -> { t; nullability = either_nullable x.nullability y.nullability }) kind
 
   let common_type_l_ order = function
   | [] -> None
@@ -277,6 +296,9 @@ struct
   let common_type = subtype
 
   let has_common_type x y = Option.is_some @@ subtype x y
+
+  let uninstantiated_row_field { source_parameter; column } =
+    fail "source parameter @%s is not instantiated, column %s has no type" source_parameter column
 
   type tyvar = Typ of t | Var of int [@@deriving show{with_path=false}, eq, json, jsonschema]
   let string_of_tyvar = function Typ t -> show t | Var i -> sprintf "'%c" (Char.chr @@ Char.code 'a' + i)
@@ -350,6 +372,46 @@ end
 
 type attr = {name : string; domain : Type.t; extra : Constraints.t; meta: Meta.t; }
   [@@deriving eq, show {with_path=false}, json, jsonschema]
+
+(**
+  Determines whether JSON null is allowed as a valid value in the column.
+
+  JSON null (i.e. the literal `null` in a JSON document) is distinct from SQL NULL.
+  - JSON null is an actual value in JSON and can appear inside arrays or objects.
+  - SQL NULL means "no value at all" and causes most JSON functions to return NULL
+    if encountered as an argument (e.g. JSON_ARRAY_APPEND returns NULL if any argument is SQL NULL).
+
+  Standard SQL DDL (e.g. CREATE TABLE) does not allow expressing whether JSON null is allowed
+  for JSON columns — it only covers SQL NULL via NOT NULL constraints.
+
+  To bridge this semantic gap, we introduce a custom meta-attribute `json_null_kind`:
+    - "true" or "auto" → JSON null is allowed (treated as a Nullable domain)
+    - "false"          → JSON null is disallowed (treated as Strict)
+
+  Additionally, if `text_as_json` is set and the underlying type is `Text`,
+  we apply the same logic (since JSON is serialized into text in that case).
+
+  The resulting domain is:
+    - Nullable → JSON null is allowed in values
+    - Strict   → JSON null is rejected during validation
+
+  This impacts how JSON expressions are parsed, validated, and how DDL is generated.
+*)
+let value_domain attr =
+  match Meta.find_opt attr.meta "json_null_kind", Meta.find_opt attr.meta "text_as_json", attr.domain with
+  | v, _, ({ t = Json; nullability } as d)
+  | v, Some "true", ({ t = Text; nullability } as d) ->
+    let nullability = match v, nullability with
+    | Some "false", Type.Strict -> Type.Strict
+    | _ -> Type.Nullable
+    in
+    { Type.t = d.t; nullability; }
+  | _, Some _, _ ->
+    fail "Column %s has text_as_json meta, but its type is not Text" attr.name
+  | Some _, _, _ ->
+    fail "Column %s has json_null_kind meta, but its type is not Json or Text" attr.name
+  | None, _, _ ->
+    attr.domain
 
 let unique_keys schema =
   let keys_of a =
@@ -494,7 +556,7 @@ struct
 
   let cross_all l = List.fold_left Join.cross [] l
 
-  let compound t1 t2 =
+  let compound ?(supertype = Type.supertype) t1 t2 =
     let open Source in
     let open Attr in
     if List.compare_lengths t1 t2 <> 0 then
@@ -507,7 +569,7 @@ struct
     in
     List.combine t1 t2
     |> List.mapi begin fun i (a1,a2) ->
-      match Type.supertype a1.attr.domain a2.attr.domain with
+      match supertype a1.attr.domain a2.attr.domain with
       | Some t ->
         let meta = Meta.shared [ a1.attr.meta; a2.attr.meta ] in
         Attr.map_attr (fun attr -> { attr with domain = t; meta }) a1
@@ -643,6 +705,7 @@ and var =
 (* It differs from Choice that in this case we should generate sql "TRUE", it doesn't seem reusable *)
 | OptionActionChoice of param_id * var list * (Pos.t * Pos.t) * option_actions_kind
 | SharedVarsGroup of vars * shared_query_ref_id
+| SourceParameter of string located
 and tuple_list_kind =
   | Insertion of schema
   | Where_in of ((Type.t * Meta.t) list * in_or_not_in) located
@@ -655,11 +718,20 @@ let ctor_vars = function
   | Verbatim _ -> []
 
 let sub_vars = function
-  | Single _ | SingleIn _ | TupleList _ | DynamicSelectJoin _ -> []
+  | Single _ | SingleIn _ | TupleList _ | DynamicSelectJoin _ | SourceParameter _ -> []
   | ChoiceIn { vars; _ } -> vars
   | OptionActionChoice (_, vars, _, _) -> vars
   | SharedVarsGroup (vars, _) -> vars
   | Choice (_, ctors) | DynamicSelect (_, ctors) -> List.concat_map ctor_vars ctors
+
+let rec all_vars vars = List.concat_map (fun v -> v :: all_vars (sub_vars v)) vars
+
+let source_parameter_occurrences vars =
+  List.filter_map (function
+    | SourceParameter name -> Some name
+    | Single _ | SingleIn _ | ChoiceIn _ | Choice _ | DynamicSelect _ | DynamicSelectJoin _ | TupleList _
+    | OptionActionChoice _ | SharedVarsGroup _ -> None)
+    (all_vars vars)
 
 let map_sub_vars f =
   let map_ctor = function
@@ -667,7 +739,7 @@ let map_sub_vars f =
     | Verbatim _ as c -> c
   in
   function
-  | Single _ | SingleIn _ | TupleList _ | DynamicSelectJoin _ as v -> v
+  | Single _ | SingleIn _ | TupleList _ | DynamicSelectJoin _ | SourceParameter _ as v -> v
   | ChoiceIn t -> ChoiceIn { t with vars = f t.vars }
   | OptionActionChoice (p, vars, pos, kind) -> OptionActionChoice (p, f vars, pos, kind)
   | SharedVarsGroup (vars, id) -> SharedVarsGroup (f vars, id)
@@ -680,6 +752,7 @@ let var_pos = function
   | OptionActionChoice (id, _, _, _) -> fst id.pos
   | ChoiceIn { param; _ } -> fst param.pos
   | SharedVarsGroup (_, id) -> fst id.pos
+  | SourceParameter name -> fst name.pos
   | DynamicSelectJoin { pos = (j1, _); _ } -> j1
 
 type alter_pos = [ `After of string | `Default | `First ] [@@deriving show {with_path=false}, eq, json, jsonschema] [@@compact_variants]
@@ -711,7 +784,7 @@ end
 type select_row_locking_kind = For_update | For_share [@@compact_variants]
 and limit = Source_type.t param list * bool
 and nested = source * (source * Schema.Join.typ located * join_condition) located list
-and source_kind = [ `Select of select_full | `Table of table_name | `Nested of nested | `ValueRows of row_values ]
+and source_kind = [ `Select of select_full | `Table of table_name | `Nested of nested | `ValueRows of row_values | `SourceParameter of param_id ]
 and source = (source_kind * source_alias option) (* alias, position *)
 and join_condition = expr Schema.Join.condition
 and select = {
