@@ -19,6 +19,26 @@ type query_scope =
   | Subquery
   | From_passthrough
 
+type cte_recursion =
+  | Not_recursive
+  | Recursive_cte
+
+type slot_level =
+  | Of_this_select
+  | Of_outer_select
+
+type slot_rows =
+  | Every_row
+  | Padded_with_nulls
+
+(* A relation slot in scope. Its columns are not known: any column referenced through [alias] is one of them. *)
+type slot_source = {
+  alias : table_name;
+  slot : Relation_slot.Name.t;
+  level : slot_level;
+  rows : slot_rows;
+}
+
 
 type env = {
   tables : Tables.table list;
@@ -38,6 +58,9 @@ type env = {
   insert_resolved_types: (string, Type.t) Hashtbl.t; (* for INSERT .. VALUES *)
   scope: query_scope;
   attr_refinement: Attr_refinement.t;
+  relation_slots: slot_source list;
+  relation_binding: Relation_slot.binding;
+  cte_recursion: cte_recursion;
 }
 
 (* Merge global tables with ctes during resolving sources in SELECT .. FROM sources, JOIN *)
@@ -112,7 +135,7 @@ and res_fun = { kind: Type.t func [@printer pp_func] ; parameters: res_expr list
   ret: Type.t option } [@@deriving show]
 
 and res_in_tuple_list =
-  ResTyped of (Type.t * Meta.t) list | Res of (res_expr * Meta.t) list [@@deriving show]
+  ResTyped of (res_expr * Type.t * Meta.t) list | Res of (res_expr * Meta.t) list [@@deriving show]
 
 let merge_params l =
   List.fold_right
@@ -136,7 +159,19 @@ let empty_env = { query_has_grouping = false;
   insert_resolved_types = Hashtbl.create 16;
   scope = Top_level;
   attr_refinement = Attr_refinement.empty;
+  relation_slots = [];
+  relation_binding = Outside_select;
+  cte_recursion = Not_recursive;
 }
+
+let relation_slot_of_alias ~env (alias : table_name) =
+  List.find_opt (fun (source : slot_source) -> String.equal source.alias.tn alias.tn) env.relation_slots
+
+let slots_of_this_select ~env =
+  List.filter (function { level = Of_this_select; _ } -> true | { level = Of_outer_select; _ } -> false) env.relation_slots
+
+let row_field (source : slot_source) cname : Type.row_field =
+  { slot = Relation_slot.Name.to_string source.slot; column = cname }
 
 let schema_of ~env name =
   let result = Tables_with_derived.get_from ~env name in
@@ -210,30 +245,49 @@ let all_columns = make_unique $ Schema.cross_all
 let resolve_column ~env {cname;tname;cpos} =
   let open Schema.Source in
   let open Attr in
+  match Stdlib.Option.bind tname (relation_slot_of_alias ~env) with
+  | Some source ->
+    let column = row_field source cname in
+    Relation_slot.ask env.relation_binding (Has { column; pos = cpos });
+    let nullability =
+      match source.rows with
+      | Every_row -> Type.Nullable_as [ column ]
+      | Padded_with_nulls -> Nullable
+    in
+    { attr = make_attribute' cname { t = Row_field column; nullability }; sources = [ source.alias ] }
+  | None ->
   let from_source =
     Stdlib.Option.bind tname (fun { tn; _ } ->
       let matches a = String.equal a.attr.name cname && List.exists (fun i -> String.equal i.tn tn) a.sources in
       List.fold_left (fun found a -> if matches a then Some a else found)
         None env.schema)
   in
-  match from_source with
-  | Some a -> a
-  | None ->
-    let t = Stdlib.Option.fold ~none:env.schema ~some:(schema_of ~env) tname in
-    let error msg = raise (At (cpos, Schema.Error (to_schema t, msg ^ " : " ^ cname))) in
-    let matches =
-      List.to_seq t
-      |> Seq.filter (fun a -> String.equal a.attr.name cname)
-    in
-    match Seq.uncons matches with
-    | None -> error "missing attribute"
-    | Some (a, rest) when Seq.is_empty rest -> a
-    | Some _ -> error "duplicate attribute"
+  let known =
+    match from_source with
+    | Some a -> a
+    | None ->
+      let t = Stdlib.Option.fold ~none:env.schema ~some:(schema_of ~env) tname in
+      let error msg = raise (At (cpos, Schema.Error (to_schema t, msg ^ " : " ^ cname))) in
+      let matches =
+        List.to_seq t
+        |> Seq.filter (fun a -> String.equal a.attr.name cname)
+      in
+      match Seq.uncons matches, tname, slots_of_this_select ~env with
+      | None, None, _ :: _ ->
+        Relation_slot.unsupported ~at:cpos "column %s of a relation slot must be qualified with the slot alias" cname
+      | None, (Some _ | None), _ -> error "missing attribute"
+      | Some (a, rest), _, _ when Seq.is_empty rest -> a
+      | Some _, _, _ -> error "duplicate attribute"
+  in
+  match tname with
+  | None when List.exists (fun s -> Option.is_some (relation_slot_of_alias ~env s)) known.sources ->
+    Relation_slot.unsupported ~at:cpos "column %s of a relation slot must be qualified with the slot alias" cname
+  | None | Some _ -> known
 
 let resolve_column_opt ~env col =
   match resolve_column ~env col with
   | attr -> Some attr
-  | exception (Schema.Error _ | Failure _ | At (_, (Schema.Error _ | Failure _))) -> None
+  | exception (Schema.Error _ | Failure _ | At (_, (Schema.Error _ | Failure _ | Relation_slot.Unsupported _))) -> None
 
 let as_column ~env = function
   | Sql.Column col -> resolve_column_opt ~env col.collated
@@ -342,6 +396,7 @@ type resolved_source = {
   rsrc_dynamic : schema_column_with_sources list;
   rsrc_physical_table : Sql.join_source option;
   rsrc_annotations : stmt_annotations;
+  rsrc_relation_slots : slot_source list;
 }
 
 module From = struct
@@ -361,6 +416,9 @@ module From = struct
 
   let dynamic_columns from =
     List.concat_map (fun src -> src.rsrc_dynamic) (Option.map_default sources [] from)
+
+  let relation_slots from =
+    List.concat_map (fun src -> src.rsrc_relation_slots) (Option.map_default sources [] from)
 
   let annotations from =
     List.fold_left
@@ -653,49 +711,16 @@ let rec resolve_columns env expr =
     match e with
     | Value x -> ResValue x.collated
     | Column col ->
-      let attr = (Attr_refinement.refine_nullability env.attr_refinement (resolve_column ~env col.collated)).attr in
-      let json_null_kind = Meta.find_opt attr.meta "json_null_kind" in
-      let text_as_json = Meta.find_opt attr.meta "text_as_json" in
-      let domain = match json_null_kind, text_as_json, attr.domain with
-        | v, _, ({ t = Json; nullability } as d)
-        | v, Some "true", ({ t = Text; nullability } as d) ->
-          (*
-            Determines whether JSON null is allowed as a valid value in the column.
-
-            JSON null (i.e. the literal `null` in a JSON document) is distinct from SQL NULL.
-            - JSON null is an actual value in JSON and can appear inside arrays or objects.
-            - SQL NULL means "no value at all" and causes most JSON functions to return NULL
-              if encountered as an argument (e.g. JSON_ARRAY_APPEND returns NULL if any argument is SQL NULL).
-
-            Standard SQL DDL (e.g. CREATE TABLE) does not allow expressing whether JSON null is allowed
-            for JSON columns — it only covers SQL NULL via NOT NULL constraints.
-
-            To bridge this semantic gap, we introduce a custom meta-attribute `json_null_kind`:
-              - "true" or "auto" → JSON null is allowed (treated as a Nullable domain)
-              - "false"          → JSON null is disallowed (treated as Strict)
-
-            Additionally, if `text_as_json` is set and the underlying type is `Text`,
-            we apply the same logic (since JSON is serialized into text in that case).
-
-            The resulting domain is:
-              - Nullable → JSON null is allowed in values
-              - Strict   → JSON null is rejected during validation
-
-            This impacts how JSON expressions are parsed, validated, and how DDL is generated.
-          *)
-          let nullability = match v, nullability with
-          | Some "false", Type.Strict -> Type.Strict
-          | _ -> Type.Nullable
-          in
-          { Type.t = d.t; nullability; }
-        | _, Some _, _ ->
-          fail "Column %s has text_as_json meta, but its type is not Text" col.collated.cname
-        | Some _, _, _ ->
-          fail "Column %s has json_null_kind meta, but its type is not Json or Text" col.collated.cname
-        | None, _, _ ->
-          attr.domain
-      in
-      ResValue domain
+      let resolved = resolve_column ~env col.collated in
+      let attr = (Attr_refinement.refine_nullability env.attr_refinement resolved).attr in
+      begin match col.collated.tname, resolved.sources with
+      | None, _ :: _ ->
+        (* found in a table of FROM: stays the only one of that name when the relation has no such column *)
+        List.iter (fun source -> Relation_slot.ask env.relation_binding (Lacks (row_field source col.collated.cname)))
+          (slots_of_this_select ~env)
+      | Some _, _ | None, [] -> ()
+      end;
+      ResValue (value_domain attr)
     | OptionActions { choice; pos; kind } ->
       let choice_id = match bool_choice_id choice with
       | Some choice_id -> choice_id
@@ -785,6 +810,8 @@ let rec resolve_columns env expr =
 and assign_types env expr =
   let { set_tyvar_strict; _ } = env in
   let option_split = function None -> None, None | Some (x,y) -> Some x, Some y in
+  let unified = Relation_slot.unified env.relation_binding in
+  let common order join types = join (List.map (unified order types) types) in
   let assign_params inferred x =
     match x with
     | ResParam ({ id; typ; }, m) when Type.is_any typ -> ResParam (make_param ~id ~typ:inferred, m)
@@ -800,7 +827,7 @@ and assign_types env expr =
     | ResOptionActions choice ->
       let (res_choice, t) = typeof choice.res_choice in
       let t =
-        match Type.common_subtype [Type.depends Bool; get_or_failwith t] with
+        match common Lower_bound Type.common_subtype [Type.depends Bool; get_or_failwith t] with
         | None -> `Error "no common subtype for ResOptionActions"
         | Some t -> `Ok t
       in
@@ -809,10 +836,11 @@ and assign_types env expr =
       (match res_in_tuple_list with
       | Res res_exprs -> ResInTupleList { param_id;
         res_in_tuple_list = ResTyped (List.map (fun (expr, meta) ->
-          let typ = expr |> typeof |> snd |> get_or_failwith in
+          let (expr, typ) = typeof expr in
+          let typ = get_or_failwith typ in
           if Type.is_any typ then
               fail "If you need to have a field as parameter in the left part you should specify a type"
-          else typ, meta
+          else expr, typ, meta
         ) res_exprs); kind; pos }, `Ok (Type.strict Bool)
       | ResTyped _ -> assert false
       )
@@ -820,7 +848,7 @@ and assign_types env expr =
     | ResChoices (n,l) ->
       let (e,t) = List.split @@ List.map (fun c -> option_split @@ Option.map typeof c.body) l in
       let t =
-        match Type.common_subtype @@ List.map get_or_failwith @@ List.filter_map identity t with
+        match common Lower_bound Type.common_subtype @@ List.map get_or_failwith @@ List.filter_map identity t with
         | None -> `Error "no common subtype for all choice branches"
         | Some t -> `Ok t
       in
@@ -837,7 +865,7 @@ and assign_types env expr =
       let (thens_e, thens_t) = List.split @@ List.map (fun { then_; _} -> typeof then_) branches in
       let whens_t =
         let types = List.map get_or_failwith @@ whens_t in
-        match Type.common_supertype @@ Option.map_default get_or_failwith (Type.depends Bool) case_t :: types with
+        match common Comparable Type.common_supertype @@ Option.map_default get_or_failwith (Type.depends Bool) case_t :: types with
         | None -> fail "no common supertype for all case when branches"
         | Some t -> t
       in
@@ -849,9 +877,9 @@ and assign_types env expr =
             let values = Type.Enum_kind.Ctors.of_list @@ List.filter_map (function ResValue { t = StringLiteral v; _ } -> Some v | _ -> None) whens_e in
             Type.Enum_kind.Ctors.compare values ctors = 0
           | Int | UInt64 | Text | Blob | Float | Datetime | FloatingLiteral _
-          | Decimal _ | Any | One_or_all | Json | StringLiteral _ | Json_path | Bool -> false in
+          | Decimal _ | Any | One_or_all | Json | StringLiteral _ | Json_path | Bool | Row_field _ -> false in
         let exhaust_checked = if is_exhausted then types else List.map Type.make_nullable types in
-        match Type.common_supertype @@ Option.map_default (fun else_t -> types @ [get_or_failwith else_t]) exhaust_checked else_t with
+        match common Upper_bound Type.common_supertype @@ Option.map_default (fun else_t -> types @ [get_or_failwith else_t]) exhaust_checked else_t with
         | None -> fail "no common supertype for all case then branches"
         | Some t -> t
       in
@@ -877,17 +905,34 @@ and assign_types env expr =
         let convert_args ret args =
           let typevar = Hashtbl.create 10 in
           let resolved_typs = Hashtbl.create 10 in
+          (* the arguments of one type variable are unified at once: to their subtype, the type of the result
+             when the variable is, otherwise they are only compared *)
+          let as_column = Hashtbl.create 10 in
+          List.iter (fun arg ->
+            match arg with
+            | Var i when not (Hashtbl.mem as_column i) ->
+              let order : Relation_slot.order =
+                match ret with
+                | Var r when Int.equal r i -> Lower_bound
+                | Var _ | Typ _ -> Comparable
+              in
+              Hashtbl.add as_column i
+                (unified order (List.filter_map (fun (a, typ) -> if equal_tyvar a arg then Some typ else None) (List.combine args types)))
+            | Var _ | Typ _ -> ())
+            args;
 
           List.iteri (fun idx (arg, typ) ->
             match arg with
             | Typ arg_ty ->
-                begin match common_type arg_ty typ with
+                let same = unified Comparable [arg_ty; typ] in
+                begin match common_type (same arg_ty) (same typ) with
                 | Some unified -> Hashtbl.add resolved_typs idx unified
                 | None -> fail "types %s and %s do not match in %s" (show arg_ty) (show typ) (show_func ())
                 end
             | Var i ->
                 let var = Hashtbl.find_default typevar i typ in
-                begin match common_type var typ with
+                let same = Hashtbl.find as_column i in
+                begin match common_type (same var) (same typ) with
                 | Some t ->
                     if !Config.debug then Type.(eprintfn "common_type %s %s = %s" (show var) (show typ) (show t));
                     Hashtbl.replace typevar i t
@@ -915,12 +960,28 @@ and assign_types env expr =
            In both cases, if we're in a context that expects a value (like a subquery), the result should be nullable. *)
         let aggregates_a_row =
           env.query_has_grouping || Option.map_default (fun o -> o.frame_has_a_row) false over in
-        let consider_agg_nullability typ = if aggregates_a_row && is_strict typ then typ else make_nullable typ in
+        let consider_agg_nullability typ =
+          match typ.nullability with
+          | (Strict | Nullable_as _) when aggregates_a_row -> typ
+          | Strict | Nullable_as _ | Nullable | Depends -> make_nullable typ
+        in
 
         let first_strict ret args =
           let has_one_strict = List.exists (fun arg -> equal_nullability arg.nullability Strict) types in
-          let ret = if has_one_strict then make_strict ret
-            else args |> common_nullability |> undepend ret in
+          let of_slots =
+            List.concat_map (fun arg ->
+              match arg.nullability with
+              | Nullable_as fields -> fields
+              | Nullable | Strict | Depends -> [])
+              types
+          in
+          let ret =
+            match has_one_strict, of_slots with
+            | true, _ -> make_strict ret
+            | false, [] -> args |> common_nullability |> undepend ret
+            (* NULL when every argument is: the others can be, so it is when the columns of the slots are *)
+            | false, _ :: _ -> { ret with nullability = nullable_as of_slots }
+          in
           ret , args
         in
 
@@ -971,7 +1032,7 @@ and assign_types env expr =
           | None -> fail "wrong number of arguments : %s" (show_func ())
           end
         | Ret t, _ when Type.is_any t -> (* lame *)
-          begin match common_supertype types with
+          begin match common Upper_bound common_supertype types with
           | Some t -> t, List.map (const t) types
           | None -> { t = Any; nullability = common_nullability types }, types
           end
@@ -1041,7 +1102,7 @@ and meta_of ~env = function
     Stdlib.Option.bind (resolve_column_opt ~env col)
       (fun a -> Meta.declared (Attr_refinement.apply env.attr_refinement a).attr.meta)
   | `Select { select_complete = { select = ({columns = [{ value = Expr ({ value; _ }, _); _ }]; from; _}, _); _ }; cte } ->
-    let ctes = match cte with Some cte -> let (ctes, _, _) = eval_cte cte in ctes | None -> [] in
+    let ctes = match cte with Some cte -> let (ctes, _, _) = eval_cte ~relation_binding:env.relation_binding cte in ctes | None -> [] in
     let env, _, _, _ = eval_nested { env with ctes = ctes @ env.ctes; scope = Subquery } from in
     Some (carried_meta ~env value)
   | `Select _ -> Some (Meta.empty ())
@@ -1207,7 +1268,18 @@ and do_join (env, params, annotations) { From.src; kind; cond; _ } =
       [ Attr_refinement.inherit_meta ~constrains col ~referenced; equated col; equated referenced ])
       common_columns
   in
+  (* the columns of a slot are not in the schema: the slot itself is padded with NULLs by an outer join *)
+  let padded (source : slot_source) = { source with rows = Padded_with_nulls } in
+  let padded_if_joined = function { level = Of_this_select; _ } as source -> padded source | { level = Of_outer_select; _ } as source -> source in
+  let (accumulated_slots, joined_slots) =
+    match kind with
+    | Inner | Straight -> env.relation_slots, src.rsrc_relation_slots
+    | Left -> env.relation_slots, List.map padded src.rsrc_relation_slots
+    | Right -> List.map padded_if_joined env.relation_slots, src.rsrc_relation_slots
+    | Full -> List.map padded_if_joined env.relation_slots, List.map padded src.rsrc_relation_slots
+  in
   let env = { env with schema;
+    relation_slots = joined_slots @ accumulated_slots;
     attr_refinement = survives_padding (Attr_refinement.keep_all (env.attr_refinement :: inherited)) } in
   let params = params @ src.rsrc_params in
   match cond with
@@ -1219,10 +1291,20 @@ and do_join (env, params, annotations) { From.src; kind; cond; _ } =
     let (p, cond_annotations) = get_params { env with set_tyvar_strict = true } e in
     env, params @ p, merge_stmt_annotations annotations cond_annotations
 
-and join env { From.base; joins } =
+and join env ({ From.base; joins } as from) =
   assert (env.schema = []);
+  let slots = From.relation_slots (Some from) in
+  if slots <> [] then
+    List.iter (fun { From.cond; pos; _ } ->
+      match cond with
+      | Schema.Join.Natural | Using _ ->
+        Relation_slot.unsupported ~at:pos "NATURAL JOIN and JOIN ... USING are not supported with relation slots, use ON"
+      | On _ | Default -> ()) joins;
   let all_tables = base.rsrc_tables @ List.concat_map (fun j -> j.From.src.rsrc_tables) joins in
-  let env = { env with tables = env.tables @ all_tables; schema = base.rsrc_schema } in
+  let env = { env with tables = env.tables @ all_tables; schema = base.rsrc_schema;
+    relation_slots =
+      base.rsrc_relation_slots @ List.filter (fun (outer : slot_source) ->
+        not (List.exists (fun ((t : table_name), _) -> String.equal t.tn outer.alias.tn) all_tables)) env.relation_slots } in
   List.fold_left do_join (env, base.rsrc_params, no_stmt_annotations) joins
 
 
@@ -1251,8 +1333,17 @@ and get_params_of_res_expr env e =
     | ResOptionActions { choice_id; res_choice; pos; kind } ->
       let (vars, annotations) = vars_of annotations res_choice in
       OptionActionChoice (choice_id, vars, pos, kind) :: acc, annotations
-    | ResInTupleList { param_id; res_in_tuple_list = ResTyped types; kind; pos } ->
-      TupleList (param_id, Where_in { value = (types, kind); pos }) :: acc, annotations
+    | ResInTupleList { param_id; res_in_tuple_list = ResTyped typed; kind; pos } ->
+      let (inner, annotations) = List.fold_left (fun st (e, _, _) -> loop st e) ([], annotations) typed in
+      (* the left part goes into the SQL as it is written: a relation cannot be put in there *)
+      List.iter (function
+        | RelationSlot { id; alias = _ } ->
+          Relation_slot.unsupported ~at:id.pos "a relation slot in the left part of IN @tuples is not supported"
+        | Single _ | SingleIn _ | ChoiceIn _ | Choice _ | DynamicSelect _ | DynamicSelectJoin _ | TupleList _
+        | OptionActionChoice _ | SharedVarsGroup _ -> ())
+        (all_vars inner);
+      TupleList (param_id, Where_in { value = (List.map (fun (_, typ, meta) -> typ, meta) typed, kind); pos }) :: acc,
+      annotations
     | ResInparam (p, m) -> SingleIn (p, m) :: acc, annotations
     | ResFun { parameters; kind; fn_pos; ret; over = _ } ->
       let (p1, annotations) =
@@ -1271,7 +1362,7 @@ and get_params_of_res_expr env e =
       in
       let (acc, annotations) = List.fold_left loop (acc, annotations) parameters in
       p1 @ acc, annotations
-    | ResInTupleList _
+    | ResInTupleList { res_in_tuple_list = Res _; _ }
     | ResValue _ -> acc, annotations
     | ResInChoice (param, kind, e) ->
       let (vars, annotations) = vars_of annotations e in
@@ -1337,7 +1428,8 @@ and ensure_res_expr = function
 and eval_nested env nested =
   (* nested selects generate new fresh schema in scope, cannot refer to outer schema,
     but can refer to attributes of tables through `tables` *)
-  let env = { env with schema = []; attr_refinement = Attr_refinement.empty } in
+  let env = { env with schema = []; attr_refinement = Attr_refinement.empty;
+    relation_slots = List.map (fun (source : slot_source) -> { source with level = Of_outer_select }) env.relation_slots } in
   (* FIXME resolved table schema depends on join (nullability with left), this is resolving too early *)
   match nested with
   | Some (t,l) ->
@@ -1362,6 +1454,14 @@ and eval_select ~order env { source_pos; columns; from; where; group; having; } 
   let (from_env, p2, resolved_from, from_annotations) =
     eval_nested { env with scope = child_scope } from
   in
+  let level_slots = From.relation_slots resolved_from in
+  if level_slots <> [] then
+    List.iter (fun c ->
+      match c.value with
+      | All -> Relation_slot.unsupported ~at:c.pos "SELECT * cannot expand a relation slot, list the columns explicitly"
+      | AllOf t when List.exists (fun (source : slot_source) -> String.equal source.alias.tn t.tn) level_slots ->
+        Relation_slot.unsupported ~at:c.pos "%s.* cannot expand a relation slot, list the columns explicitly" t.tn
+      | AllOf _ | Expr _ -> ()) columns;
   let env = { from_env with scope = env.scope } in
   let env = { env with query_has_grouping = List.length group > 0 } in
   let narrow = Option.map_default (narrow_columns ~resolve:(resolve_column_opt ~env) ~constrains:(const true)) Attr_refinement.empty in
@@ -1472,7 +1572,11 @@ and resolve_source env ((kind, alias) as source) =
     match alias with
     | None -> []
     | Some { Sql.table_name; _ } ->
-      let table = match kind with `Table t -> Some t | `Select _ | `Nested _ | `ValueRows _ -> None in
+      let table =
+        match kind with
+        | `Table t -> Some t
+        | `Select _ | `Nested _ | `ValueRows _ | `RelationSlot _ -> None
+      in
       [ { alias = table_name; target = table } ]
   in
   { r with rsrc_aliases = aliases; rsrc_annotations = {
@@ -1480,6 +1584,35 @@ and resolve_source env ((kind, alias) as source) =
       src_tbls = r.rsrc_tables @ r.rsrc_annotations.src_tbls;
       table_aliases = aliases @ r.rsrc_annotations.table_aliases;
     } }
+
+and eval_relation_slot env id alias =
+  let name =
+    match Relation_slot.Name.of_param_id id with
+    | Some name -> name
+    | None -> failed ~at:id.pos "relation slot must be named"
+  in
+  let alias =
+    match alias with
+    | Some { table_name; column_aliases = None } -> table_name.value
+    | Some { table_name; column_aliases = Some _ } ->
+      Relation_slot.unsupported ~at:table_name.pos "column aliases are not supported for relation slots"
+    | None -> Relation_slot.unsupported ~at:id.pos "relation slot @%s requires an alias: FROM @%s AS alias"
+                (Relation_slot.Name.to_string name) (Relation_slot.Name.to_string name)
+  in
+  begin match env.cte_recursion with
+  | Recursive_cte -> Relation_slot.unsupported ~at:id.pos "relation slots are not supported inside recursive CTEs"
+  | Not_recursive -> ()
+  end;
+  begin match env.relation_binding with
+  | Outside_select -> Relation_slot.unsupported ~at:id.pos "relation slots are supported only in SELECT statements"
+  | Open _ -> ()
+  end;
+  { rsrc_schema = [];
+    rsrc_params = [RelationSlot { id; alias }];
+    rsrc_tables = [alias, []]; rsrc_aliases = [];
+    rsrc_dynamic = []; rsrc_physical_table = None;
+    rsrc_annotations = no_stmt_annotations;
+    rsrc_relation_slots = [ { alias; slot = name; level = Of_this_select; rows = Every_row } ] }
 
 and eval_source env (x, alias) =
   let resolve_schema_with_alias schema = begin match alias with
@@ -1492,6 +1625,7 @@ and eval_source env (x, alias) =
     | None -> schema, []
   end in
   match x with
+  | `RelationSlot id -> eval_relation_slot env id alias
   | `Select select ->
     let (s, p, _, annotations) = eval_select_full env select in
     let alias_tn = Option.map (fun { table_name; _ } -> table_name.value) alias in
@@ -1508,7 +1642,7 @@ and eval_source env (x, alias) =
     let s, tables = resolve_schema_with_alias s in
     { rsrc_schema = s; rsrc_params = p; rsrc_tables = tables; rsrc_aliases = [];
       rsrc_dynamic = dyn; rsrc_physical_table = None;
-      rsrc_annotations = annotations }
+      rsrc_annotations = annotations; rsrc_relation_slots = [] }
   | `Nested from ->
     let (env, p, from_, annotations) = eval_nested env (Some from) in
     let s, _ = infer_schema env [dummy_loc All] in
@@ -1516,7 +1650,8 @@ and eval_source env (x, alias) =
     let s = attrs_only "Nested source cannot have dynamic columns" s in
     { rsrc_schema = s; rsrc_params = p; rsrc_tables = env.tables; rsrc_aliases = [];
       rsrc_dynamic = From.dynamic_columns from_; rsrc_physical_table = None;
-      rsrc_annotations = annotations }
+      rsrc_annotations = annotations;
+      rsrc_relation_slots = slots_of_this_select ~env }
   | `Table s ->
     let (name,s) = Tables_with_derived.get ~env s in
     let is_cte = List.exists (fun (n, _) -> n = name) env.ctes in
@@ -1527,7 +1662,7 @@ and eval_source env (x, alias) =
       rsrc_tables = List.map (fun name -> name, s) sources; rsrc_aliases = [];
       rsrc_dynamic = [];
       rsrc_physical_table = if is_cte then None else Some { Sql.table = name; alias = alias_tn };
-      rsrc_annotations = no_stmt_annotations }
+      rsrc_annotations = no_stmt_annotations; rsrc_relation_slots = [] }
   | `ValueRows { row_constructor_list; row_order; row_limit; } ->
     (*
       The columns of the table output from VALUES have the implicitly
@@ -1561,12 +1696,12 @@ and eval_source env (x, alias) =
     let s, tables = resolve_schema_with_alias s in
     { rsrc_schema = s; rsrc_params = p; rsrc_tables = tables; rsrc_aliases = [];
       rsrc_dynamic = []; rsrc_physical_table = None;
-      rsrc_annotations = annotations }
+      rsrc_annotations = annotations; rsrc_relation_slots = [] }
 
 
 and eval_select_full env { select_complete; cte } =
   let (ctes, p1, cte_annotations) =
-    Stdlib.Option.fold ~none:([], [], no_stmt_annotations) ~some:eval_cte cte in
+    Stdlib.Option.fold ~none:([], [], no_stmt_annotations) ~some:(eval_cte ~relation_binding:env.relation_binding) cte in
   let env = { env with ctes = ctes @ env.ctes } in
   let (s, p2, kind, annotations) =
     eval_select_complete ~order:select_complete.order env select_complete
@@ -1579,10 +1714,11 @@ and eval_select_complete ?(order = []) ?(compound_env = fun env _ -> env) env st
     eval_compound ~env:(compound_env env s1) (p1, s1, cardinality, stmt) in
   s, p, kind, merge_stmt_annotations annotations other_annotations
 
-and eval_cte { cte_items; is_recursive } =
+and eval_cte ~relation_binding { cte_items; is_recursive } =
   let open Schema.Source in
   List.fold_left begin fun (acc_ctes, acc_vars, acc_annotations) cte ->
-    let env = { empty_env with ctes = acc_ctes; scope = Subquery } in
+    let cte_recursion = if is_recursive then Recursive_cte else Not_recursive in
+    let env = { empty_env with ctes = acc_ctes; scope = Subquery; cte_recursion; relation_binding } in
     let table_name = make_table_name cte.cte_name.value in
     let a1 = Schema.Source.of_schema in
     let s1, p1, _kind, annotations =
@@ -1612,6 +1748,13 @@ and eval_cte { cte_items; is_recursive } =
         | CteSharedQuery shared_query_name ->
           let (_, stmt) = Shared_queries.get shared_query_name.value in
           let s1, p1, kind, _ = eval_select_full env stmt in
+          List.iter (function
+            | RelationSlot _ ->
+              Relation_slot.unsupported ~at:shared_query_name.pos
+                "relation slots of a reusable query used as a CTE are not supported"
+            | Single _ | SingleIn _ | ChoiceIn _ | Choice _ | DynamicSelect _ | DynamicSelectJoin _ | TupleList _
+            | OptionActionChoice _ | SharedVarsGroup _ -> ())
+            (all_vars p1);
           s1, [SharedVarsGroup (p1, shared_query_name)], kind, no_stmt_annotations
       )
     in
@@ -1653,7 +1796,20 @@ and eval_compound ~env result =
       (* TODO: next step is to support it for UNIONS (but if it's possible to control it) *)
       let msg = "Union/Except/Intersect doesn't support dynamic columns" in
       let first = located_attrs_only msg s1 in
-      List.fold_left Schema.compound (List.map (fun column -> column.value) first) (List.map (attrs_only msg) s2l)
+      (* a column of a relation slot united with another column is of the type of the result *)
+      let compound united next =
+        if List.compare_lengths united next <> 0 then Schema.compound united next
+        else
+          let (united, next) =
+            List.split (List.map2 (fun (a : _ Schema.Source.Attr.t) (b : _ Schema.Source.Attr.t) ->
+              let as_column = Relation_slot.unified env.relation_binding Upper_bound [ a.attr.domain; b.attr.domain ] in
+              let same = Schema.Source.Attr.map_attr (fun attr -> { attr with domain = as_column attr.domain }) in
+              same a, same b)
+              united next)
+          in
+          Schema.compound united next
+      in
+      List.fold_left compound (List.map (fun column -> column.value) first) (List.map (attrs_only msg) s2l)
       |> List.map2 (fun column value -> AttrWithSources { column with value }) first
     )
   in
@@ -1784,7 +1940,7 @@ let with_constraints attrs constraints : Schema.t =
   ) attrs
 
 
-let rec eval (stmt:Sql.stmt) =
+let rec eval ~relation_binding (stmt:Sql.stmt) =
   let open Stmt in
   let open Schema.Source in
   let open Attr in
@@ -1805,7 +1961,7 @@ let rec eval (stmt:Sql.stmt) =
         table_defs = [ located_name, List.map (fun (c : Alter_action_attr.t) -> c.name) schema ] }
   | Create (located_name, Like source) ->
       let schema = List.map Alter_action_attr.from_attr (Tables.get_schema source) in
-      eval (Create (located_name, Schema { schema; constraints = []; indexes = [] }))
+      eval ~relation_binding (Create (located_name, Schema { schema; constraints = []; indexes = [] }))
   | Create ({ value = name; _ } as located_name, Select { value=select; _ }) ->
       let (schema, params, _, annotations) = eval_select_full empty_env select in
       let schema = attrs_only "CREATE TABLE AS SELECT cannot have dynamic columns" schema in
@@ -2039,7 +2195,7 @@ let rec eval (stmt:Sql.stmt) =
     begin match stmt with
     | None -> [], p, Other, no_stmt_annotations
     | Some stmt ->
-      let (schema, p2, kind, annotations) = eval stmt in
+      let (schema, p2, kind, annotations) = eval ~relation_binding stmt in
       schema, p @ p2, kind, annotations
     end
   | Update (table,ss,w,o,lim) ->
@@ -2050,7 +2206,8 @@ let rec eval (stmt:Sql.stmt) =
       update_tables ~env [{ rsrc_schema = r; rsrc_params = [];
         rsrc_tables = [(f, s)]; rsrc_aliases = []; rsrc_dynamic = [];
         rsrc_physical_table = Some { Sql.table = f; alias = None };
-        rsrc_annotations = { no_stmt_annotations with src_tbls = [ f, s ] } }] ss w
+        rsrc_annotations = { no_stmt_annotations with src_tbls = [ f, s ] };
+        rsrc_relation_slots = [] }] ss w
     in
     let env = { env with schema = update_schema_with_aliases [] r; is_update = true } in
     let (p3, order_annotations) = params_of_order o [] { env with tables = [(f, s)] } in
@@ -2067,7 +2224,7 @@ let rec eval (stmt:Sql.stmt) =
     [], params @ p3 @ List.map (fun p -> Single (p, Meta.empty())) lim, Update None,
     merge_stmt_annotations annotations order_annotations
   | Select select ->
-    let (schema, params, kind, annotations) = eval_select_full empty_env select in
+    let (schema, params, kind, annotations) = eval_select_full { empty_env with relation_binding } select in
     List.map drop_sources schema, params, kind, annotations
   | CreateRoutine (name,_,_) ->
     [], [], CreateRoutine name, no_stmt_annotations
@@ -2093,6 +2250,7 @@ type var_shape =
   | Shape_choice of string option * ctor_shape list
   | Shape_dyn_select of string option * ctor_shape list
   | Shape_dyn_join of string option
+  | Shape_relation of string option
 and ctor_shape =
   | Shape_simple of string option * var_shape list
   | Shape_verbatim of string
@@ -2107,13 +2265,14 @@ let rec var_shape = function
   | Choice (id, cs) -> Shape_choice (id.value, List.map ctor_shape cs)
   | DynamicSelect (id, cs) -> Shape_dyn_select (id.value, List.map ctor_shape cs)
   | DynamicSelectJoin { pid; _ } -> Shape_dyn_join pid.value
+  | RelationSlot { id; _ } -> Shape_relation id.value
 and ctor_shape = function
   | Simple { ctor = p; body = args; _ } -> Shape_simple (p.value, List.map var_shape (Stdlib.Option.value ~default:[] args))
   | Verbatim (n, _) -> Shape_verbatim n
 
 module Var_unifier : sig
   type t
-  val create : unit -> t
+  val create : Relation_slot.binding -> t
   val note : t -> string -> Type.t -> unit
   val alias : t -> string -> string -> unit
   val typ : t -> string -> default:Type.t -> Type.t
@@ -2121,14 +2280,14 @@ end = struct
   type node = { name : string; mutable state : state }
   and state = Root of Type.t option | Link of node
 
-  type t = (string, node) Hashtbl.t
+  type t = { nodes : (string, node) Hashtbl.t; relation_binding : Relation_slot.binding }
 
-  let create () = Hashtbl.create 10
+  let create relation_binding = { nodes = Hashtbl.create 10; relation_binding }
 
   let node t name =
-    match Hashtbl.find_opt t name with
+    match Hashtbl.find_opt t.nodes name with
     | Some n -> n
-    | None -> let n = { name; state = Root None } in Hashtbl.add t name n; n
+    | None -> let n = { name; state = Root None } in Hashtbl.add t.nodes name n; n
 
   (* one node per variable, so nodes are compared physically *)
   let rec root n =
@@ -2136,8 +2295,9 @@ end = struct
     | Root typ -> n, typ
     | Link p -> let (r, _) as res = root p in (* relink directly to root so next lookups are one step *) if r != p then n.state <- Link r; res
 
-  let unify name t1 t2 =
-    match Type.common_type t1 t2 with
+  let unify t name t1 t2 =
+    let as_column = Relation_slot.unified t.relation_binding Comparable [ t1; t2 ] in
+    match Type.common_type (as_column t1) (as_column t2) with
     | Some x ->
       if !Config.debug then eprintfn "unify var %s %s %s => %s" name (Type.show t1) (Type.show t2) (Type.show x);
       x
@@ -2145,7 +2305,7 @@ end = struct
 
   let note t name typ =
     let (r, existing) = root (node t name) in
-    r.state <- Root (Some (Option.map_default (unify name typ) typ existing))
+    r.state <- Root (Some (Option.map_default (unify t name typ) typ existing))
 
   let alias t n1 n2 =
     let (r1, _) = root (node t n1) in
@@ -2156,15 +2316,16 @@ end = struct
     end
 
   let typ t name ~default =
-    Stdlib.Option.bind (Hashtbl.find_opt t name) (snd $ root)
+    Stdlib.Option.bind (Hashtbl.find_opt t.nodes name) (snd $ root)
     |> Option.default default
 end
 
 (* FIXME unify each choice separately *)
-let unify_params l =
+let unify_params ~relation_binding l =
   if !Config.debug then l |> List.iter (fun p -> eprintfn "var %s" (show_var p));
-  let unifier = Var_unifier.create () in
+  let unifier = Var_unifier.create relation_binding in
   let choices = Hashtbl.create 10 in
+  let scalars = ref [] in
   let rec bound_names vars =
     vars |> List.concat_map (function
       | Single (p, _) | SingleIn (p, _) -> [p.id.value]
@@ -2180,35 +2341,46 @@ let unify_params l =
       List.iter2 (fun n1 n2 -> match n1, n2 with Some n1, Some n2 -> Var_unifier.alias unifier n1 n2 | _ -> ()) names1 names2
     | Some (`Branches _), `Branches _ -> failed ~at:p.pos "choice %s is used several times with different branches" n
     | Some `Dynamic, `Dynamic -> failed ~at:p.pos "dynamic select %s occurs several times in one statement (not supported)" n
+    | Some `Relation, `Relation -> ()
+    | Some `Relation, (`Branches _ | `Dynamic) | Some (`Branches _ | `Dynamic), `Relation ->
+      Relation_slot.unsupported ~at:p.pos "parameter %s is used both as a relation slot and as a choice" n
     | Some `Dynamic, `Branches _ | Some (`Branches _), `Dynamic ->
       if n = dynamic_col_param_name then
         failed ~at:p.pos "dynamic_select reserves the name %s for the column picker, rename choice %s" n n
       else
         failed ~at:p.pos "parameter %s is ambiguous : used as both choice and dynamic select" n
   in
-  let rec collect var =
+  let rec collect ?within var =
     begin match var with
     | Single ({ id; typ; _ }, _) | SingleIn ({ id; typ; _ }, _) ->
-      Option.may (fun name -> Var_unifier.note unifier name typ) id.value
+      Option.may (fun name -> Var_unifier.note unifier name typ; scalars := (name, id.pos) :: !scalars) id.value
+    | RelationSlot { id; _ } ->
+      Option.may (Relation_slot.unsupported ~at:id.pos "a relation slot cannot be inside %s") within;
+      register id `Relation
     | Choice (p, ctors) ->
       register p (`Branches (List.map ctor_shape ctors, bound_names (List.concat_map ctor_vars ctors)))
     | DynamicSelect (p, _) -> register p `Dynamic
     | TupleList _ | ChoiceIn _ | OptionActionChoice _ | SharedVarsGroup _ | DynamicSelectJoin _ -> ()
     end;
-    List.iter collect (sub_vars var)
+    let within =
+      match var with
+      | Choice _ | DynamicSelect _ -> Some "a choice"
+      | OptionActionChoice _ -> Some "an optional part of the statement"
+      | Single _ | SingleIn _ | ChoiceIn _ | TupleList _ | SharedVarsGroup _ | DynamicSelectJoin _ | RelationSlot _ -> within
+    in
+    List.iter (collect ?within) (sub_vars var)
   in
   (* if no other clues - input parameters are strict *)
   let final { id; typ; _ } =
     let typ = Option.map_default (Var_unifier.typ unifier ~default:typ) typ id.value in
     make_param ~id ~typ:(Type.undepend typ Strict)
   in
-  let rec rewrite = function
-    | Single (p, m) -> Single (final p, m)
-    | SingleIn (p, m) -> SingleIn (final p, m)
-    | v -> map_sub_vars (List.map rewrite) v
-  in
-  List.iter collect l;
-  List.map rewrite l
+  List.iter (fun var -> collect var) l;
+  List.iter (fun (name, pos) ->
+    match Hashtbl.find_opt choices name with
+    | Some `Relation -> Relation_slot.unsupported ~at:pos "parameter %s is used both as a relation slot and as a value" name
+    | Some (`Branches _ | `Dynamic) | None -> ()) !scalars;
+  map_params (fun (p, m) -> final p, m) l
 
 let is_alpha = function
 | 'a'..'z' -> true
@@ -2275,19 +2447,72 @@ type result = {
   typed : signature;
   dialect_features : Dialect.dialect_support list;
   annotations : stmt_annotations;
+  relation_slots : Relation_slot.t list;
 }
 
 let scope_of ?cte from =
   let (ctes, _, cte_annotations) =
-    Stdlib.Option.fold ~none:([], [], no_stmt_annotations) ~some:eval_cte cte in
+    Stdlib.Option.fold ~none:([], [], no_stmt_annotations) ~some:(eval_cte ~relation_binding:(Open ignore)) cte in
   let (_, _, _, from_annotations) =
-    eval_nested { empty_env with ctes; scope = Subquery } from
+    eval_nested { empty_env with ctes; scope = Subquery; relation_binding = Open ignore } from
   in
   merge_stmt_annotations cte_annotations from_annotations
 
 let eval_parsed sql { Parser.stmt; dialect_features } =
-  let (schema, p1, kind, annotations) = eval stmt in
-  let (sql, p2) = complete_sql kind sql in
-  { typed = { sql; schema; vars = unify_params (p1 @ p2); kind }; dialect_features; annotations }
+  let evaluated relation_binding stmt =
+    let (schema, p1, kind, annotations) = eval ~relation_binding stmt in
+    let (sql, p2) = complete_sql kind sql in
+    let vars = unify_params ~relation_binding (p1 @ p2) in
+    { typed = { sql; schema; vars; kind }; dialect_features; annotations; relation_slots = [] }
+  in
+  match stmt with
+  | Create _ | Drop _ | DropView _ | Alter _ | Rename _ | CreateIndex _ | Insert _ | Delete _
+  | DeleteMulti _ | Set _ | Update _ | UpdateMulti _ | CreateRoutine _ | CreateType _ | DropType _
+  | CreateExtension _ | DropExtension _ | CreateDatabase _ | DropDatabase _ | AlterDatabase _ | Truncate _
+  | RecoverTable _ | CreateSequence _ | AlterSequence _ | DropSequence _ -> evaluated Outside_select stmt
+  | Select select ->
+    let analysed =
+      Relation_analysis.run select
+        ~evaluate:(fun select ->
+          let demands = ref [] in
+          match evaluated (Open (fun demand -> demands := demand :: !demands)) (Select select) with
+          | statement ->
+            if !Config.dynamic_select then
+              List.iter (function
+                | RelationSlot { id; alias = _ } ->
+                  Relation_slot.unsupported ~at:id.pos "relation slots cannot be combined with dynamic_select yet"
+                | Single _ | SingleIn _ | ChoiceIn _ | Choice _ | DynamicSelect _ | DynamicSelectJoin _ | TupleList _
+                | OptionActionChoice _ | SharedVarsGroup _ -> ())
+                (all_vars statement.typed.vars);
+            Ok { Relation_analysis.statement; schema = statement.typed.schema; vars = statement.typed.vars;
+                 kind = statement.typed.kind; demands = List.rev !demands }
+          | exception (Schema.Error _ | Failure _ | At (_, (Schema.Error _ | Failure _)) as exn) -> Error exn)
+    in
+    let { Relation_analysis.statement; schema; vars; kind; demands = _ } = analysed.evaluation in
+    { statement with
+      typed = { statement.typed with schema; vars; kind };
+      relation_slots = analysed.relation_slots;
+      annotations =
+        { statement.annotations with
+          expr_types =
+            List.map (fun (typed : Type.t located) -> { typed with value = analysed.first_instance typed.value })
+              statement.annotations.expr_types;
+          result_aliases =
+            List.map (fun (aliased : attr located) ->
+              { aliased with value = { aliased.value with domain = analysed.first_instance aliased.value.domain } })
+              statement.annotations.result_aliases;
+          src_tbls = analysed.scope statement.annotations.src_tbls;
+          select_scopes =
+            List.map (fun (scope : select_scope) ->
+              let table_here (name : table_name) =
+                List.exists (fun (a : table_alias) -> String.equal a.alias.value.tn name.tn && Option.is_some a.target)
+                  scope.table_aliases
+              in
+              { scope with
+                src_tbls =
+                  List.concat_map (fun ((name, _) as table) ->
+                    if table_here name then [ table ] else analysed.scope [ table ])
+                    scope.src_tbls })
+              statement.annotations.select_scopes } }
 
 let parse sql = eval_parsed sql (Parser.parse_stmt sql)

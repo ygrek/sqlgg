@@ -35,6 +35,7 @@ type result = {
   typed : signature;
   dialect_features : Dialect.dialect_support list;
   annotations : stmt_annotations;
+  relation_slots : Relation_slot.t list;
 }
 
 val no_stmt_annotations : stmt_annotations

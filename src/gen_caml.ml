@@ -166,6 +166,7 @@ module L = struct
   | { t = One_or_all; _ }
   | { t = UInt64; _ }
   | { t = Any; _ } as t -> type_name t
+  | { t = Row_field column; _ } -> uninstantiated_row_field column
 
   let as_runtime_repr_name = function
   | { t = Blob; _ }
@@ -183,6 +184,7 @@ module L = struct
   | { t = Json; _ } -> "json"
   | { t = UInt64; _ } -> "uint64"
   | { t = One_or_all; _ } -> "text"
+  | { t = Row_field column; _ } -> uninstantiated_row_field column
 
 
   let as_api_type = as_lang_type
@@ -449,7 +451,7 @@ let match_variant_pattern i name args ~is_poly =
             if List.mem s seen_names
             then ((seen_wildcards, seen_names, false), None)
             else ((seen_wildcards, s :: seen_names, false), Some s)
-        | DynamicSelectJoin _ ->
+        | DynamicSelectJoin _ | RelationSlot _ ->
           ((seen_wildcards, seen_names, all_wc), None)
       ) ([], [], true) arg_list
     in
@@ -497,7 +499,7 @@ let classify_var = function
   | Single (p, meta) -> Bound_param (p, meta)
   | TupleList (p, Where_in _) -> Where_in_group (p, [])
   | TupleList _ -> Substituted
-  | SingleIn _ | DynamicSelect _ | DynamicSelectJoin _ -> No_params
+  | SingleIn _ | DynamicSelect _ | DynamicSelectJoin _ | RelationSlot _ -> No_params
   | ChoiceIn { param; vars; _ } -> Where_in_group (param, vars)
   | OptionActionChoice (id, vars, _, _) -> Option_group (id, vars)
   | Choice (id, ctors) -> Choice_group (id, ctors)
@@ -520,7 +522,7 @@ let set_var ~src ~leaf index var =
     | Single ({ id; _ }, _) | SingleIn ({ id; _ }, _) | TupleList (id, _)
     | ChoiceIn { param = id; _ } | OptionActionChoice (id, _, _, _)
     | Choice (id, _) | DynamicSelect (id, _) -> Some id
-    | DynamicSelectJoin _ | SharedVarsGroup _ -> None
+    | DynamicSelectJoin _ | SharedVarsGroup _ | RelationSlot _ -> None
   in
   let option_payload_names vars =
     let (_, payload_names) =
@@ -722,7 +724,7 @@ let output_literal_codecs ~src vars =
           | SingleIn (param, meta) -> custom offset [ param.typ, meta ]
           | TupleList (_, Insertion schema) -> custom offset (List.map (fun attr -> attr.domain, attr.meta) schema)
           | TupleList (_, Where_in { value = (types, _); _ }) -> custom offset types
-          | Single _ | TupleList (_, ValueRows _) | DynamicSelectJoin _ -> []
+          | Single _ | TupleList (_, ValueRows _) | DynamicSelectJoin _ | RelationSlot _ -> []
           | SharedVarsGroup (vars, _) -> codecs ~reference:(Some offset) vars
           | ChoiceIn _ | Choice _ | DynamicSelect _ | OptionActionChoice _ -> codecs ~reference (Sql.sub_vars var))
         vars
@@ -780,7 +782,8 @@ let guard_empty_insertion sql_pieces ~empty body =
       (function
         | `SubstTuple (id, Insertion _) -> Some (resolve_tuple_label id)
         | `SubstTuple (_, (Where_in _ | ValueRows _))
-        | `Text _ | `Choice _ | `Optional _ | `DynamicSelect _ | `DynamicIn _ | `SubstIn _ | `Cond _ -> None)
+        | `Text _ | `Choice _ | `Optional _ | `DynamicSelect _ | `DynamicIn _ | `SubstIn _ | `Cond _
+        | `Relation _ -> None)
       sql_pieces
   with
   | None -> body
@@ -795,7 +798,7 @@ let join_ctors_of_vars vars =
   let joins = List.filter_map (function
     | Sql.DynamicSelectJoin { pos; source; _ } -> Some (fst pos, source)
     | Sql.Single _ | SingleIn _ | ChoiceIn _ | Choice _ | DynamicSelect _
-    | TupleList _ | OptionActionChoice _ | SharedVarsGroup _ -> None) vars
+    | TupleList _ | OptionActionChoice _ | SharedVarsGroup _ | RelationSlot _ -> None) vars
   in
   let occurrences =
     List.fold_left (fun acc (_, s) ->
@@ -820,6 +823,12 @@ let cond_test ~ctor_of ~deps_of = function
 
 let render_cond ~ctor_of ~deps_of cond body =
   sprintf {|(if %s then %s else "")|} (cond_test cond ~ctor_of ~deps_of) body
+
+let relation_chosen name = sprintf "__sqlgg_slot_%s" name
+let relation_module name = sprintf "Sqlgg_slot_%s" name
+
+(* The relation chosen for a slot is a record: see [emit_relation_module] *)
+let relation_field name field = sprintf "%s.%s.%s" (relation_chosen name) (relation_module name) field
 
 let make_sql ~to_literal ~join_ctors l =
   let rec render l =
@@ -869,6 +878,7 @@ let make_sql ~to_literal ~join_ctors l =
         |> sprintf {|"SELECT %s WHERE FALSE"|} in
       let not_empty = gen_tuple_substitution ~to_literal ~is_row:true label schema in
       Some (sprintf {|( if %s = [] then %s else ( "VALUES " ^ %s ) )|} label empty not_empty)
+    | `Relation id -> Some (relation_field (make_param_name 0 id) "sql")
   and render_arms ~is_poly name arms =
     sprintf "(match %s with %s)"
       (make_param_name 0 name)
@@ -958,6 +968,7 @@ let emit_dynamic_select_body ~c ~dynamic_infos ~in_module ~with_callback ~sql_pi
           ~deps_of:(fun _ -> deps_ref di)
       in
       build_parts (expr :: acc) pending_comma rest
+    | `Relation _ :: _ -> failwith "relation slots cannot be combined with dynamic_select yet"
     | (`Choice _ | `Optional _ | `DynamicSelect _ | `SubstIn _ | `DynamicIn _ | `SubstTuple _) as piece :: rest ->
       let expr = make_sql ~to_literal ~join_ctors [piece] in
       let acc = if pending_comma then expr :: quote "," :: acc else expr :: acc in
@@ -1043,6 +1054,45 @@ let emit_dynamic_module_select ~module_kind ~dynamic_infos ~sql_pieces ({ stmt; 
   emit_func ~name:"select" ~has_callback:with_callback ~format_input ~module_kind stmt
     (fun c -> emit_dynamic_select_body ~c ~dynamic_infos ~in_module:true ~with_callback ~sql_pieces q)
 
+let relation_name (slot : Relation_slot.t) = Relation_slot.Name.to_string slot.name
+
+module Relation : sig
+  type t = private {
+    slot : Relation_slot.t;
+    label : string;
+    home : string;
+  }
+  val all : labels_taken:string list -> modules_taken:string list -> Relation_slot.t list -> t list
+end = struct
+  type t = {
+    slot : Relation_slot.t;
+    label : string;
+    home : string;
+  }
+  let labels ~taken names =
+    List.drop (List.length taken) (Name.idents ~prefix:"arg" (taken @ List.map String.uncapitalize_ascii names))
+  let all ~labels_taken ~modules_taken slots =
+    let args = labels ~taken:labels_taken (List.map relation_name slots) in
+    let homes = labels ~taken:(List.map String.uncapitalize_ascii modules_taken) args in
+    List.map2 (fun slot (label, home) -> { slot; label; home = String.capitalize_ascii home }) slots (List.combine args homes)
+end
+
+(* The relations of a slot: a record each, of the SQL of the relation *)
+let emit_relation_module (slot : Relation_slot.t) =
+  let sql_name (name : Sql.table_name) =
+    let ident s =
+      match !Dialect.selected with
+      | Dialect.MySQL | TiDB -> Gen_migrations.quote_id s
+      | SQLite | PostgreSQL -> sprintf {|"%s"|} (String.concat {|""|} (String.split_on_char '"' s))
+    in
+    String.concat "." (List.map ident (option_list name.db @ [ name.tn ]))
+  in
+  emit_module (relation_module (relation_name slot)) (fun () ->
+    output "type t = { sql : string }";
+    List.iter (fun (inst : Relation_slot.instance) ->
+      output "let %s = { sql = %s }" inst.candidate.builder (quote (sql_name (fst inst.candidate.table))))
+      (Relation_slot.instances slot))
+
 let emit_sql_with_subst subst (stmt : Query.t) sql_pieces =
   let to_literal = output_literal_codecs ~src:stmt.src stmt.vars in
   let sql = make_sql ~to_literal ~join_ctors:(join_ctors_of_vars stmt.vars) sql_pieces in
@@ -1062,9 +1112,9 @@ let emit_sql_with_subst subst (stmt : Query.t) sql_pieces =
     output "in";
     "__sqlgg_sql"
 
-let generate_stmt ~return_expr ~module_kind ({ stmt; _ } as q : Query.named) =
+let generate_stmt ?(emit = gen_func ~dynamic_infos:[]) ~return_expr ~module_kind ({ stmt; _ } as q : Query.named) =
   if not (supports_module_kind module_kind stmt) then () else
-  gen_func ~dynamic_infos:[] ~module_kind q @@ fun c ->
+  emit ~module_kind q @@ fun c ->
   let empty_exec_result =
     sprintf {|%s { T.affected_rows = 0L; insert_id = None }|} return_expr
   in
@@ -1139,7 +1189,7 @@ let generate_enum_modules stmts =
   let get_enum typ = match typ.Sql.Type.t with 
     | Union { ctors; _ } -> Some ctors
     | Int | Text | Blob | Float | Bool | Json | UInt64
-    | Datetime | Decimal _ | FloatingLiteral _ | Any | StringLiteral  _ | Json_path | One_or_all -> None
+    | Datetime | Decimal _ | FloatingLiteral _ | Any | StringLiteral  _ | Json_path | One_or_all | Row_field _ -> None
   in
 
   let enum_unless_codec codec typ meta =
@@ -1295,12 +1345,47 @@ let generate_dynamic_select_modules stmts =
     )
   ) stmts
 
+let generate_relation_slot_modules ~return_expr stmts =
+  List.iter (fun ({ name; stmt; _ } as q : Query.named) ->
+    match stmt.relation_slots with
+    | [] -> ()
+    | _ :: _ ->
+      let kinds = List.filter (fun module_kind -> supports_module_kind module_kind stmt) [`Single; `Fold; `List] in
+      let names = List.map relation_name stmt.relation_slots in
+      let relations =
+        Relation.all stmt.relation_slots
+          ~labels_taken:(List.filter (fun name -> not (List.exists (String.equal name) names))
+            (Props.substs stmt.props @ names_of_vars stmt.vars))
+          ~modules_taken:(List.map relation_module names @ List.map module_kind_name kinds)
+      in
+      let emit ~module_kind (_ : Query.named) body =
+        emit_func ~name:"select" ~has_callback:(has_row_callback stmt || module_kind = `Single) ~module_kind stmt body
+          ~format_input:(fun v ->
+            match List.find_opt (fun { Relation.slot; _ } -> String.equal v (relation_name slot)) relations with
+            | Some { label; _ } -> sprintf "~%s:(%s : %s.t)" label (relation_chosen v) (relation_module v)
+            | None -> format_func_input ~dyn_annot:identity [] v)
+      in
+      empty_line ();
+      emit_module (String.capitalize_ascii name) (fun () ->
+        List.iter (fun { Relation.slot; _ } -> emit_relation_module slot) relations;
+        empty_line ();
+        let generate = generate_stmt ~emit ~return_expr in
+        generate ~module_kind:`Direct q;
+        List.iter (fun module_kind ->
+          emit_module_annotated (module_kind_name module_kind) (fun () -> generate ~module_kind q))
+          kinds;
+        (* named after the slot only here: the code above is free to use any other module of that name *)
+        List.iter (fun { Relation.slot; home; _ } -> output "module %s = %s" home (relation_module (relation_name slot)))
+          relations))
+    stmts
+
 let generate_stmt_wrapper ~return_expr ~module_kind ({ stmt; _ } as q : Query.named) =
   let dynamic_infos = get_all_dynamic_select_infos q in
-  match dynamic_infos with
-  | [] -> generate_stmt ~return_expr ~module_kind q
-  | [_] -> ()
-  | _ :: _ :: _ ->
+  match stmt.relation_slots, dynamic_infos with
+  | _ :: _, _ -> ()
+  | [], [] -> generate_stmt ~return_expr ~module_kind q
+  | [], [_] -> ()
+  | [], _ :: _ :: _ ->
     if supports_module_kind module_kind stmt then
       gen_func ~dynamic_infos ~module_kind q (fun c ->
         emit_dynamic_select_body ~c ~dynamic_infos ~in_module:false ~with_callback:true
@@ -1314,6 +1399,7 @@ let generate_direct_body ~io stmts =
   in
   generate_enum_modules stmts;
   generate_dynamic_select_modules stmts;
+  generate_relation_slot_modules ~return_expr stmts;
   empty_line ();
   List.iter (generate_stmt_wrapper ~return_expr ~module_kind:`Direct) stmts
 
@@ -1348,7 +1434,10 @@ let generate ~gen_io ~migrations name stmts =
     stmts;
   [`Single; `Fold; `List]
   |> List.filter (fun module_kind ->
-    List.exists (fun (q : Query.named) -> supports_module_kind module_kind q.stmt) stmts)
+    List.exists (fun ({ stmt; _ } : Query.named) ->
+      match stmt.relation_slots with
+      | [] -> supports_module_kind module_kind stmt
+      | _ :: _ -> false) stmts)
   |> List.iteri (fun i module_kind ->
     if i > 0 then output "";
     emit_module_annotated (module_kind_name module_kind) (fun () ->
@@ -1413,6 +1502,8 @@ let generate ~gen_io ~migrations name stmts =
 module Generator_base = struct
 
   type t = unit
+
+  let relation_slots = Gen.Relation_slots_supported
 
   let start () = ()
 

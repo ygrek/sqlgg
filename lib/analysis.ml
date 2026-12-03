@@ -74,6 +74,7 @@ module Extensions = struct
 
   and source (kind, _) =
     match kind with
+    | `RelationSlot id -> report id.pos "relation slot (FROM @name)"
     | `Select sf -> select_full sf
     | `Table _ -> []
     | `Nested n -> nested n

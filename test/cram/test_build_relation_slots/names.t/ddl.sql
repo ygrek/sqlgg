@@ -1,0 +1,2 @@
+CREATE TABLE users (id INT NOT NULL, status TEXT NOT NULL);
+CREATE TABLE tags (id INT NOT NULL, status TEXT NOT NULL, name TEXT);

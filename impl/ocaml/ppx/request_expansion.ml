@@ -24,6 +24,7 @@ let expand ~loc ~statement (query : Query.named) =
     | One_or_all -> [%expr Sqlgg_request.One_or_all]
     | Union { ctors; _ } -> union ctors
     | Any -> [%expr Sqlgg_request.Any]
+    | Row_field column -> Sqlgg.Sql.Type.uninstantiated_row_field column
   in
   let native =
     scalar ~union:(fun ctors ->

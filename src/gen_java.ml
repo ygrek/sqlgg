@@ -49,6 +49,7 @@ let as_lang_type t =
   | One_or_all 
   | UInt64
   | Json_path -> assert false
+  | Row_field column -> Type.uninstantiated_row_field column
 
 let as_api_type = String.capitalize_ascii $ as_lang_type
 
@@ -95,6 +96,8 @@ let set_param name index param =
 let output_params_binder name _ params = List.iteri (set_param name) params
 
 type t = unit
+
+let relation_slots = Gen.Relation_slots_unsupported "java"
 
 let start () = ()
 

@@ -2916,6 +2916,179 @@ let test_fn_group_by_arg = [
   ];
 ]
 
+let test_relation_slot_parser =
+  let parses_from_slot =
+    "FROM named parameter" >:: fun () ->
+      match (Parser.parse_stmt "SELECT COUNT(1) FROM @source AS source").stmt with
+      | Select {
+          select_complete = {
+            select = ({ from = Some (((`RelationSlot id, Some alias), [])); _ }, []);
+            _;
+          };
+          _;
+        } ->
+        assert_equal (Some "source") id.value;
+        assert_equal "source" alias.table_name.value.tn
+      | stmt -> assert_failure (Sql.show_stmt stmt)
+  in
+  let scalar_stays_scalar =
+    "scalar parameter" >:: fun () ->
+      match (Parser.parse_stmt "SELECT @value").stmt with
+      | Select _ -> ()
+      | stmt -> assert_failure (Sql.show_stmt stmt)
+  in
+  [parses_from_slot; scalar_stays_scalar]
+
+let with_schema ddl f () =
+  Analysis.with_context (fun () ->
+    List.iter (fun sql -> ignore (Syntax.parse sql)) ddl;
+    f ())
+
+let builders () =
+  match Relation_candidate.all () with
+  | Ok candidates -> List.map (fun (c : Relation_candidate.t) -> c.builder) candidates
+  | Error e -> assert_failure (Relation_candidate.show_error e)
+
+let test_relation_slot_candidates = [
+  "tables, in declaration order" >:: with_schema
+    [ "CREATE TABLE zeta (id INT)"; "CREATE TABLE alpha (id INT)" ] (fun () ->
+      assert_equal ~printer:(String.concat ", ") [ "table_zeta"; "table_alpha" ] (builders ()));
+  "names that normalize to one builder are an error, not a suffix" >:: with_schema
+    [ "CREATE TABLE `a-b` (id INT)"; "CREATE TABLE a_b (id INT)" ] (fun () ->
+      match Relation_candidate.all () with
+      | Ok _ -> assert_failure "expected a name collision"
+      | Error (Name_collision { builder; _ }) -> assert_equal "table_a_b" builder);
+]
+
+let analysed sql =
+  match (Syntax.parse sql).relation_slots with
+  | [ slot ] -> slot
+  | slots -> assert_failure (sprintf "expected one relation slot, got %d" (List.length slots))
+
+let accepted (slot : Relation_slot.t) =
+  List.map (fun (i : Relation_slot.instance) -> i.candidate.builder) (Relation_slot.instances slot)
+
+let rejections (slot : Relation_slot.t) =
+  List.map (fun (r : Relation_slot.rejection) -> r.rejected.builder ^ ": " ^ r.reason) slot.rejections
+
+let list_kinds sql =
+  List.filter_map (function
+    | SingleIn (p, _) -> Some (Type.show_kind p.typ.t)
+    | Single _ | ChoiceIn _ | Choice _ | DynamicSelect _ | DynamicSelectJoin _ | TupleList _
+    | OptionActionChoice _ | SharedVarsGroup _ | RelationSlot _ -> None) (all_vars (Syntax.parse sql).typed.vars)
+
+let test_relation_slot_analysis = [
+  "COUNT(1) accepts every table" >:: with_schema
+    [ "CREATE TABLE a (id INT)"; "CREATE TABLE b (x TEXT)" ] (fun () ->
+      let slot = analysed "SELECT COUNT(1) AS n FROM @s AS s" in
+      assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_b" ] (accepted slot));
+  "a selected column filters by name" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, y TEXT)"; "CREATE TABLE c (x INT)" ] (fun () ->
+      let slot = analysed "SELECT s.id FROM @s AS s" in
+      assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_b" ] (accepted slot);
+      assert_equal ~printer:(String.concat "; ") [ "table_c: missing attribute : id" ] (rejections slot));
+  "a type that depends on the relation chosen is not supported yet" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT)"; "CREATE TABLE c (id TEXT NOT NULL)" ] (fun () ->
+      List.iter (fun sql ->
+        match Syntax.parse sql with
+        | _ -> assert_failure ("expected to be rejected: " ^ sql)
+        | exception Prelude.At (_, Relation_slot.Unsupported _) -> ())
+        [ "SELECT s.id FROM @s AS s";
+          "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id = @id" ]);
+  "several slots in one statement are not supported yet" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)" ] (fun () ->
+      List.iter (fun sql ->
+        match Syntax.parse sql with
+        | _ -> assert_failure ("expected to be rejected: " ^ sql)
+        | exception Prelude.At (_, Relation_slot.Unsupported _) -> ())
+        [ "SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.id = r.id" ]);
+  "the values of a list typed the same by every relation keep that type" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x TEXT)" ] (fun () ->
+      let sql = "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id IN @ids" in
+      assert_equal ~printer:(String.concat ", ") [ "Int" ] (list_kinds sql));
+  "the values of a list typed differently by two relations are not supported" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id TEXT NOT NULL)" ] (fun () ->
+      match Syntax.parse "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id IN @ids" with
+      | _ -> assert_failure "expected the list to be rejected"
+      | exception Prelude.At (_, Relation_slot.Unsupported _) -> ());
+  "the left part of a list of tuples may be of columns of a slot" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, x INT NOT NULL, y INT NOT NULL)" ] (fun () ->
+      assert_equal ~printer:(String.concat ", ") [ "table_a" ]
+        (accepted (analysed "SELECT a.id FROM @a AS a WHERE (a.x, a.y) IN @pairs")));
+  "a value made of a column and something else is not supported yet" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id TEXT NOT NULL)"; "CREATE TABLE c (id DECIMAL(10,2) NOT NULL)" ]
+    (fun () ->
+      List.iter (fun sql ->
+        match Syntax.parse sql with
+        | _ -> assert_failure ("expected to be rejected: " ^ sql)
+        | exception Prelude.At (_, Relation_slot.Unsupported _) -> ())
+        [ "SELECT s.id + 1 AS x FROM @s AS s"; "SELECT s.id FROM @s AS s UNION SELECT 1" ];
+      assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_b"; "table_c" ]
+        (accepted (analysed "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id IS NOT NULL")));
+  "a column referenced without a table is not a column of the relation" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, msg TEXT)"; "CREATE TABLE b (id INT NOT NULL)"; "CREATE TABLE logs (msg TEXT NOT NULL)" ]
+    (fun () ->
+      let slot = analysed "SELECT s.id, msg FROM logs JOIN @s AS s ON s.id > 0" in
+      assert_equal ~printer:(String.concat ", ") [ "table_b" ] (accepted slot);
+      assert_equal ~printer:(String.concat "; ")
+        [ "table_a: duplicate attribute : msg"; "table_logs: missing attribute : id" ] (rejections slot));
+  "the columns of a slot on the padded side of an outer join are NULL for every relation" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x TEXT)"; "CREATE TABLE logs (n INT NOT NULL)" ]
+    (fun () ->
+      List.iter (fun sql ->
+        let r = Syntax.parse sql in
+        match r.typed.schema with
+        | [ Attr { value = { domain = { t = Int; nullability = Nullable }; _ }; pos = _ } ] -> ()
+        | _ -> assert_failure (sql ^ ": expected a nullable INT"))
+        [ "SELECT s.id FROM logs LEFT JOIN @s AS s ON s.id = logs.n";
+          "SELECT s.id FROM @s AS s RIGHT JOIN logs ON s.id = logs.n";
+          "SELECT s.id FROM logs LEFT JOIN (logs AS g JOIN @s AS s ON s.id = g.n) ON g.n = logs.n" ]);
+  "a slot inside a CTE is bound like any other" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x TEXT)" ] (fun () ->
+      let slot = analysed "WITH c AS (SELECT s.id FROM @s AS s) SELECT c.id FROM c" in
+      assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_b" ] (accepted slot));
+  "a slot of a reusable query used as a CTE is not supported" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)" ] (fun () ->
+      let reusable = "SELECT s.id FROM @s AS s" in
+      begin match (Parser.parse_stmt reusable).stmt with
+      | Select select -> Shared_queries.add "with_slot" (reusable, select)
+      | stmt -> assert_failure (Sql.show_stmt stmt)
+      end;
+      List.iter (fun sql ->
+        match Syntax.parse sql with
+        | _ -> assert_failure ("expected the slot of the reusable query to be rejected: " ^ sql)
+        | exception Prelude.At ((start, stop), Relation_slot.Unsupported _) ->
+          assert_equal ~printer:identity "&with_slot" (String.sub sql start (stop - start)))
+        [ "WITH c AS &with_slot SELECT c.id FROM c";
+          "WITH c AS &with_slot SELECT c.id FROM c JOIN @s AS s ON s.id = c.id" ]);
+  "a slot is found wherever a subquery can be" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, x INT NOT NULL)" ] (fun () ->
+      let sub = "(SELECT MAX(s.id) FROM @s AS s)" in
+      List.iter (fun sql -> assert_equal ~msg:sql ~printer:(String.concat ", ") [ "table_a" ] (accepted (analysed sql)))
+        [ sprintf "SELECT %s AS m FROM a" sub;
+          sprintf "SELECT a.id FROM a WHERE a.id = %s" sub;
+          sprintf "SELECT a.id FROM a WHERE a.id IN %s" sub;
+          sprintf "SELECT a.id FROM a JOIN a AS b ON b.id = %s" sub;
+          sprintf "SELECT a.x FROM a GROUP BY a.x HAVING COUNT(1) > %s" sub;
+          sprintf "SELECT a.id FROM a ORDER BY %s" sub;
+          sprintf "SELECT GROUP_CONCAT(a.x ORDER BY %s) AS xs FROM a" sub;
+          sprintf "SELECT CASE WHEN a.id = %s THEN 1 ELSE 0 END AS c FROM a" sub;
+          sprintf "SELECT t.m FROM (SELECT %s AS m FROM a) t" sub;
+          sprintf "WITH c AS (SELECT %s AS m FROM a) SELECT c.m FROM c" sub ];
+      match Syntax.parse (sprintf "SELECT a.id FROM a WHERE (%s, a.x) IN @pairs" sub) with
+      | _ -> assert_failure "the left part of a tuple list is not substituted, a slot there has to be rejected"
+      | exception Prelude.At (_, Relation_slot.Unsupported _) -> ());
+  "a table alias of a subquery hides the slot alias" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, name TEXT)"; "CREATE TABLE b (id INT NOT NULL)" ] (fun () ->
+      let slot = analysed "SELECT s.id FROM @s AS s WHERE EXISTS (SELECT 1 FROM a AS s WHERE s.name = 'x')" in
+      assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_b" ] (accepted slot));
+  "a column used only in a subquery still filters the relations" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, name TEXT)"; "CREATE TABLE b (id INT NOT NULL)" ] (fun () ->
+      let slot = analysed "SELECT s.id FROM @s AS s WHERE EXISTS (SELECT 1 FROM b WHERE b.id = s.id AND s.name = 'x')" in
+      assert_equal ~printer:(String.concat ", ") [ "table_a" ] (accepted slot);
+      assert_equal ~printer:(String.concat "; ") [ "table_b: missing attribute : name" ] (rejections slot));
+]
+
 let test_join_hole_whitespace =
   let join_var sql sub =
     let j1 = String.find sql sub in
@@ -3174,6 +3347,9 @@ let run () =
     "test_nullability_rules" >::: test_nullability_rules;
     "test_nullability_narrowing" >::: test_nullability_narrowing;
     "test_fn_group_by_arg" >::: test_fn_group_by_arg;
+    "relation slot parser" >::: test_relation_slot_parser;
+    "relation slot candidates" >::: test_relation_slot_candidates;
+    "relation slot analysis" >::: test_relation_slot_analysis;
     "test_join_hole_whitespace" >::: test_join_hole_whitespace;
     "test_split_locates_statements" >:: test_split_locates_statements;
     "test_line_starts_locate_stripped_offsets" >:: test_line_starts_locate_stripped_offsets;

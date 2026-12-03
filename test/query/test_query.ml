@@ -41,6 +41,24 @@ let test_lower_static_bind =
       `Bind { param = p; original = "?" };
     ]
 
+let test_relation_slot =
+  "relation slot stays a fragment" >:: fun () ->
+  let sql = "SELECT 1 FROM @src AS s WHERE s.id = ?" in
+  let slot = located ~value:(Some "src") (14, 18) in
+  let p = make_param ~id:(located (37, 38)) ~typ:(Type.strict Int) in
+  let vars = [ RelationSlot { id = slot; alias = { db = None; tn = "s" } }; Single (p, meta) ] in
+  let template =
+    [
+      `Text "SELECT 1 FROM ";
+      `Relation slot;
+      `Text " AS s WHERE s.id = ";
+      `Bind { param = p; original = "?" };
+    ]
+  in
+  assert_template ~msg:"of_sql" (of_sql sql vars) template;
+  assert_template ~msg:"fill spelling the bind" (fill_sql sql vars)
+    [ `Text "SELECT 1 FROM "; `Relation slot; `Text " AS s WHERE s.id = ?" ]
+
 let test_lower_bind_in_choice_arm =
   "of_sql bind in Choice arm exact" >:: fun () ->
   let sql = "x( ?)" in
@@ -343,7 +361,7 @@ let rec option_arm_has_nested_dynamic l =
       List.exists
         (function
           | `Choice _ | `Optional _ | `DynamicSelect _ -> true
-          | `Text _ | `SubstIn _ | `DynamicIn _ | `SubstTuple _ | `Cond _ -> false)
+          | `Text _ | `SubstIn _ | `DynamicIn _ | `SubstTuple _ | `Cond _ | `Relation _ -> false)
         some
   | _ :: tl -> option_arm_has_nested_dynamic tl
 
@@ -817,6 +835,7 @@ let () =
     "query"
     >::: [
            test_lower_static_bind;
+           test_relation_slot;
            test_lower_bind_in_choice_arm;
            test_poly_choice_render_and_squash;
            test_static_bind;
