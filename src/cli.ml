@@ -38,14 +38,26 @@ let process_json module_name queries =
       queries; tables = Tables.snapshot () }
   |> Yojson.Basic.to_channel ~suf:"\n" stdout
 
-let process_stmts = function
-  | Cxx -> Cxx.process
+let process_stmts lang =
+  let without_source_parameters generator process name stmts =
+    List.iter (fun ({ stmt; _ } : Query.named) ->
+      match stmt.source_parameters with
+      | [] -> ()
+      | source_parameter :: _ ->
+        Prelude.fail "source parameter @%s%s is supported only by the OCaml generators, not by %s"
+          source_parameter.name
+          (Stdlib.Option.fold ~none:"" ~some:(fun name -> " in " ^ name) (Props.name stmt.props))
+          generator) stmts;
+    process name stmts
+  in
+  match lang with
+  | Cxx -> without_source_parameters "cxx" Cxx.process
   | Caml -> Caml.process
   | Caml_io -> Caml_io.process
-  | Xml -> Xml_gen.process
+  | Xml -> without_source_parameters "xml" Xml_gen.process
   | Json -> process_json
-  | Java -> Java.process
-  | CSharp -> CSharp.process
+  | Java -> without_source_parameters "java" Java.process
+  | CSharp -> without_source_parameters "csharp" CSharp.process
 
 type recorded_blocks =
   | Function_list_blocks of

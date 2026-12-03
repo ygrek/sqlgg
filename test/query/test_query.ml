@@ -41,6 +41,24 @@ let test_lower_static_bind =
       `Bind { param = p; original = "?" };
     ]
 
+let test_source_parameter =
+  "source parameter stays a fragment" >:: fun () ->
+  let sql = "SELECT 1 FROM @src AS s WHERE s.id = ?" in
+  let source_parameter = make_located ~value:"src" ~pos:(14, 18) in
+  let p = make_param ~id:(located (37, 38)) ~typ:(Type.strict Int) in
+  let vars = [ SourceParameter source_parameter; Single (p, meta) ] in
+  let template =
+    [
+      `Text "SELECT 1 FROM ";
+      `Relation source_parameter.value;
+      `Text " AS s WHERE s.id = ";
+      `Bind { param = p; original = "?" };
+    ]
+  in
+  assert_template ~msg:"of_sql" (of_sql sql vars) template;
+  assert_template ~msg:"fill spelling the bind" (fill_sql sql vars)
+    [ `Text "SELECT 1 FROM "; `Relation source_parameter.value; `Text " AS s WHERE s.id = ?" ]
+
 let test_lower_bind_in_choice_arm =
   "of_sql bind in Choice arm exact" >:: fun () ->
   let sql = "x( ?)" in
@@ -343,7 +361,7 @@ let rec option_arm_has_nested_dynamic l =
       List.exists
         (function
           | `Choice _ | `Optional _ | `DynamicSelect _ -> true
-          | `Text _ | `SubstIn _ | `DynamicIn _ | `SubstTuple _ | `Cond _ -> false)
+          | `Text _ | `SubstIn _ | `DynamicIn _ | `SubstTuple _ | `Cond _ | `Relation _ -> false)
         some
   | _ :: tl -> option_arm_has_nested_dynamic tl
 
@@ -609,7 +627,7 @@ let test_shared_vars_group =
     let outer, var, sp, _group_id, shared_sql, select_full =
       shared_vars_fixture ()
     in
-    Shared_queries.add "sq" (shared_sql, select_full);
+    Shared_queries.add ~name:"sq" ~sql:shared_sql ~select:select_full ~props:[];
     assert_template ~msg:"SharedVarsGroup of_sql"
       (of_sql outer [ var ])
       [
@@ -660,7 +678,7 @@ let test_shared_query_with_choice =
        SELECT id FROM t WHERE { status = @s }?;\n";
     match compile_one ~dynamic_select:Props.Off "WITH f AS &frag SELECT id FROM f" with
     | { typed = { vars = [ SharedVarsGroup (shared_vars, id) ] as vars; sql; _ }; _ } ->
-        let shared_sql, (_ : Sql.select_full) = Shared_queries.get id.value in
+        let shared_sql = (Shared_queries.get id.value).sql in
         begin match of_sql shared_sql shared_vars with
         | [ `Text before; (`Optional _ as choice) ] ->
             assert_template ~msg:"reused query lowered in place"
@@ -817,6 +835,7 @@ let () =
     "query"
     >::: [
            test_lower_static_bind;
+           test_source_parameter;
            test_lower_bind_in_choice_arm;
            test_poly_choice_render_and_squash;
            test_static_bind;

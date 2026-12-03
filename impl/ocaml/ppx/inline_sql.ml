@@ -184,6 +184,12 @@ let () =
     Stdlib.Option.iter
       (fail ~loc:statement "%s")
       (Gen.params_mode_error ~params_mode syntax.typed.kind);
+    let () =
+      match syntax.source_parameters with
+      | [] -> ()
+      | source_parameter :: _ ->
+        fail ~loc:statement "source parameter @%s is not supported in [%%sql] yet" source_parameter.name
+    in
     let query =
       Query.of_result
         (Sqlgg.Props.File (Filename.basename input_name) :: block.props)

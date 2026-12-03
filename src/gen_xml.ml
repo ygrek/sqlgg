@@ -99,6 +99,7 @@ let get_sql_string q =
   | `DynamicIn (_p, _, sqls) -> String.concat "" @@ List.map (map 0 ) sqls
   | `Choice _ | `Optional _ | `DynamicSelect _ -> "{TODO dynamic choice}"
   | `Cond _ -> "{TODO dynamic join}"
+  | `Relation _ -> fail "source parameters are not supported by the xml generator"
   in
   String.concat "" @@ List.mapi map @@ Gen.get_sql q
 

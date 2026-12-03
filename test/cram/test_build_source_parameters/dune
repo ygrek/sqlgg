@@ -1,0 +1,5 @@
+(cram
+ (deps
+  %{bin:sqlgg}
+  clients.sh
+  ../print_impl.ml))
