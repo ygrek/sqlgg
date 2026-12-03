@@ -12,7 +12,7 @@ picks one of these values, never a table name string.
 
 ```sql
 CREATE TABLE users (id INT NOT NULL, name TEXT);
-CREATE TABLE drafts (id INT NOT NULL, name TEXT, title TEXT NOT NULL);
+CREATE TABLE drafts (id INT, name TEXT NOT NULL);
 CREATE TABLE logs (msg TEXT NOT NULL);
 
 -- @count_from
@@ -33,7 +33,8 @@ end
 let n = Count_from.select db ~source:Count_from.Source.table_drafts
 ```
 
-A relation is a record of its SQL. Input that names a relation must be parsed by
+A relation is a record, as a column of a [dynamic select](./dynamic-select.md) is: the SQL
+of the relation. Input that names a relation must be parsed by
 the application into its own choice and mapped to one of the generated values.
 
 The argument and the module are named after the slot. A name OCaml would not accept
@@ -50,14 +51,37 @@ the relation, and every loaded table that meets it is offered:
 
 - it has the columns referenced through the alias of the slot;
 - a column compared with something (`source.id > 5`, `source.id = other.id`) is comparable with it;
+- a column that makes a value together with something else (`source.id + 1`,
+  `COALESCE(source.name, 'x')`, a `CASE` branch, a `UNION` column) is of the type of that value:
+  `source.id + 1.5` does not accept a relation where `id` is an integer;
 - it has no column named as a column the statement references without a table.
+
+## Types that depend on the choice
+
+When the type of a result column or of a parameter depends on the chosen relation,
+the record tells how to read or bind it, and that type is its parameter:
 
 ```sql
 -- @select_id
-SELECT source.id FROM @source AS source WHERE source.id > @min;
+SELECT source.id FROM @source AS source;
 ```
 
-`logs` has no `id` and is not offered: `Select_id.Source` has `table_users` and `table_drafts`.
+```ocaml
+module Source : sig
+  type 'i0 t = { sql : string; get_0 : T.row -> int -> 'i0 }
+  val table_users : T.Types.Int.t t
+  val table_drafts : T.Types.Int.t option t
+end
+val select : [> `RO ] T.connection -> source:'i0 Source.t -> (id:'i0 -> unit) -> unit
+```
+
+`logs` has no `id` and is not offered. A parameter compared with such a column
+gets the same type: `WHERE source.id = @id` makes `~id` of type `'i0`.
+
+A column with [`module=`](./metadata.md#modulename) gives the type of its module: with
+`users.id` of `User_id` and `orders.id` of `Order_id` the values are
+`table_users : User_id.t t` and `table_orders : Order_id.t t`, so an id of one table is not
+accepted for the other. A codec given by `get_column=` or `set_param=` gives the type it reads or takes.
 
 The same name used twice is a single choice (`FROM @src AS child JOIN @src AS parent`).
 A slot may appear in a subquery, including a correlated one, in a derived table and in a CTE.
@@ -75,11 +99,9 @@ A slot may appear in a subquery, including a correlated one, in a derived table 
   the relation is an argument of the whole statement;
 - inline SQL (`[%sql]`) rejects a statement with a relation slot;
 - a reusable query that has a relation slot cannot be used as a CTE (`WITH x AS &query`);
-- the types of the result columns and of the parameters have to be the same whatever
-  relation is chosen: `SELECT source.id` is rejected when `id` is `INT` in one of the
-  tables that fit and `TEXT`, or nullable, in another;
-- a column of a slot cannot make a value together with something else (`source.id + 1`,
-  `COALESCE(source.name, 'x')`, a `CASE` branch, a `UNION` column);
+- a type that depends on the relation chosen has to be a result column or a named
+  parameter: `IN @list` over a column typed differently by two relations and
+  unnamed `?` parameters in that position are rejected;
 - a statement has one slot;
 - the chosen table is written into the SQL quoted and in lower case, the way sqlgg
   stores identifiers: on a case-sensitive database a table whose real name has

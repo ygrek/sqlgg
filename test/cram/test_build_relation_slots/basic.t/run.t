@@ -1,5 +1,7 @@
-A relation slot accepts every loaded table that fits the query. A relation is a record of its SQL,
-the relations of a slot are the values of a module named after the slot.
+A relation slot accepts every loaded table that fits the query. A relation is a record, as a column
+of a dynamic select is: its SQL, and how to read a result column or bind a parameter whose type
+depends on the relation. That type is a parameter of the record; COUNT(1) depends on nothing,
+so the record has none.
 
   $ sqlgg -no-header -gen caml -params unnamed -dialect mysql basic.sql > basic.ml
   $ cp ../../print_impl.ml .
@@ -12,6 +14,7 @@ the relations of a slot are the values of a module named after the slot.
                 type t = { sql : string; }
                 val table_users : t
                 val table_drafts : t
+                val table_external : t
                 val table_logs : t
               end
             val select :
@@ -22,22 +25,27 @@ the relations of a slot are the values of a module named after the slot.
           sig
             module Sqlgg_slot_source :
               sig
-                type t = { sql : string; }
-                val table_users : t
-                val table_drafts : t
+                type 'i0 t = { sql : string; get_0 : T.row -> int -> 'i0; }
+                val table_users : T.Types.Int.t t
+                val table_drafts : T.Types.Int.t option t
+                val table_external : T.Types.Text.t t
               end
             val select :
         module Count_by_id :
           sig
             module Sqlgg_slot_source :
               sig
-                type t = { sql : string; }
-                val table_users : t
-                val table_drafts : t
+                type 'i0 t = {
+                  sql : string;
+                  bind_id : T.params -> 'i0 -> unit;
+                }
+                val table_users : T.Types.Int.t t
+                val table_drafts : T.Types.Int.t t
+                val table_external : T.Types.Text.t t
               end
             val select :
               [> `RO ] T.connection ->
-              source:Sqlgg_slot_source.t -> id:T.Types.Int.t -> T.Types.Int.t
+              source:'i0 Sqlgg_slot_source.t -> id:'i0 -> T.Types.Int.t
   $ ocamlfind ocamlc -package sqlgg.traits -I . -c basic.ml
   $ ocamlfind ocamlc -package unix,sqlgg.traits -I . -linkpkg -o run.exe basic.cmo print_impl.cmo run.ml
   $ ./run.exe | grep -E '^===|PREPARE|\[SQL\]|get_column'
@@ -49,24 +57,28 @@ the relations of a slot are the values of a module named after the slot.
   [MOCK] PREPARE[2]: SELECT COUNT(1) AS n FROM `logs` AS source
   [SQL] SELECT COUNT(1) AS n FROM `logs` AS source
   [MOCK] get_column_Int[0] = 4
-  === select_id drafts ===
+  === select_id drafts: nullable id ===
   [MOCK] PREPARE[3]: SELECT source.id FROM `drafts` AS source
   [SQL] SELECT source.id FROM `drafts` AS source
-  === select_id users, as a list ===
-  [MOCK] PREPARE[4]: SELECT source.id FROM `users` AS source
-  [SQL] SELECT source.id FROM `users` AS source
+  === select_id external: text id ===
+  [MOCK] PREPARE[4]: SELECT source.id FROM `external` AS source
+  [SQL] SELECT source.id FROM `external` AS source
   === count_by_id users ===
   [MOCK] PREPARE[5]: SELECT COUNT(1) AS n FROM `users` AS source WHERE source.id = ?
   [SQL] SELECT COUNT(1) AS n FROM `users` AS source WHERE source.id = 7
   [MOCK] get_column_Int[0] = 1
+  === count_by_id external ===
+  [MOCK] PREPARE[6]: SELECT COUNT(1) AS n FROM `external` AS source WHERE source.id = ?
+  [SQL] SELECT COUNT(1) AS n FROM `external` AS source WHERE source.id = 'x'
+  [MOCK] get_column_Int[0] = 1
 
-A table that does not fit the statement is not among the relations of its slot
+A parameter takes the type of the column it is compared with
 (the message is matched without colors and by the words every compiler version has):
 
   $ export OCAML_COLOR=never
 
-  $ ocamlfind ocamlc -package sqlgg.traits -I . -c not_offered.ml 2>&1 | grep -o 'Unbound value Q.Count_by_id.Source.table_logs'
-  Unbound value Q.Count_by_id.Source.table_logs
+  $ ocamlfind ocamlc -package sqlgg.traits -I . -c wrong_type.ml 2>&1 | grep -o 'has type int64 but an expression was expected of type'
+  has type int64 but an expression was expected of type
 
 The IO flavour compiles as well:
 

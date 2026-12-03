@@ -738,9 +738,30 @@ module Relation_slot_oracle = struct
       | SingleIn _ | ChoiceIn _ | Choice _ | DynamicSelect _ | DynamicSelectJoin _ | TupleList _
       | OptionActionChoice _ | SharedVarsGroup _ | RelationSlot _ -> None) (all_vars vars)
 
-  let predicted_types (analysed : Syntax.result) (_ : Relation_slot.instance list) =
-    List.map (function Attr a -> a.value.domain | Dynamic _ -> Type.depends Any) analysed.typed.schema,
-    named_params analysed.typed.vars
+  let predicted_types (analysed : Syntax.result) chosen =
+    let evidence = List.concat_map (fun (inst : Relation_slot.instance) -> inst.evidence) chosen in
+    let columns =
+      List.mapi (fun i c ->
+        let dependent =
+          List.find_map (function
+            | Relation_slot.Column_type (j, (a : attr)) when Int.equal i j -> Some a.domain
+            | Column_type _ | Parameter_type _ -> None) evidence
+        in
+        match dependent, c with
+        | Some domain, _ -> domain
+        | None, Attr a -> a.value.domain
+        | None, Dynamic _ -> Type.depends Any) analysed.typed.schema
+    in
+    let params =
+      List.map (fun (n, t) ->
+        n,
+        Option.default t
+          (List.find_map (function
+            | Relation_slot.Parameter_type (n', (t, _)) when String.equal n n' -> Some t
+            | Column_type _ | Parameter_type _ -> None) evidence))
+        (named_params analysed.typed.vars)
+    in
+    columns, params
 
   let chosen slots combo =
     List.fold_right (fun (slot, tname) rest ->
@@ -770,8 +791,7 @@ module Relation_slot_oracle = struct
       in
       match accepted, compiled (substitute case.query combo) with
       | Some _, None -> QCheck2.Test.fail_reportf "unsound: %s accepted but does not compile" (show_combo ())
-      | None, Some _ when case.exact && Option.is_some analysed ->
-        QCheck2.Test.fail_reportf "incomplete: %s compiles but is rejected" (show_combo ())
+      | None, Some _ when case.exact -> QCheck2.Test.fail_reportf "incomplete: %s compiles but is rejected" (show_combo ())
       | None, (Some _ | None) -> true
       | Some (r, chosen), Some full ->
         let (columns, params) = predicted_types r chosen in
@@ -788,11 +808,13 @@ end
 
 (* What a statement does with a column of a slot, against what it does with that column of a table.
    Compared with something, the column has to be comparable with it, as a column of a table is: the slot offers
-   the table exactly when the statement compiles with the table. *)
+   the table exactly when the statement compiles with the table. Making a value with something, the column
+   has to be of the type of the value: the slot offers the table exactly when that value is of the type of the column. *)
 module Relation_slot_order = struct
   open Relation_slot_oracle
 
-  type case = { column : column; query : string }
+  type use = Compared | Made
+  type case = { column : column; use : use; query : string }
 
   let kinds = [ "INT"; "BIGINT UNSIGNED"; "FLOAT"; "DECIMAL(10,2)"; "TEXT"; "BLOB"; "DATETIME"; "BOOLEAN"; "JSON"; "ENUM('a','b')" ]
 
@@ -801,7 +823,7 @@ module Relation_slot_order = struct
     List.concat (List.mapi (fun i kind ->
       [ { cname = sprintf "k%d" i; kind; nullable = false }; { cname = sprintf "n%d" i; kind; nullable = true } ]) kinds)
 
-  let show { column; query } =
+  let show { column; query; use = _ } =
     sprintf "t(c %s%s)\n%s" column.kind (if column.nullable then " NULL" else " NOT NULL") query
 
   let gen =
@@ -817,19 +839,26 @@ module Relation_slot_order = struct
        with a table the common type of the three *)
     let met2 = oneof [ pair known_met known_met; return ("@p", "@q") ] in
     let compared = sprintf "SELECT COUNT(1) AS n FROM k, @s AS s WHERE %s" in
+    let made = sprintf "SELECT %s AS x FROM k, @s AS s" in
     let use =
       oneof [
-        map2 (fun op m -> compared (sprintf "s.c %s %s" op m)) (oneof_list [ "="; "<>"; "<"; ">=" ]) met;
-        map (fun m -> compared (sprintf "%s = s.c" m)) met;
-        map (fun (a, b) -> compared (sprintf "s.c IN (%s, %s)" a b)) met2;
-        map (fun (a, b) -> compared (sprintf "s.c BETWEEN %s AND %s" a b)) met2;
-        map (fun m -> compared (sprintf "s.c IS NOT NULL AND s.c = %s" m)) met;
+        map2 (fun op m -> Compared, compared (sprintf "s.c %s %s" op m)) (oneof_list [ "="; "<>"; "<"; ">=" ]) met;
+        map (fun m -> Compared, compared (sprintf "%s = s.c" m)) met;
+        map (fun (a, b) -> Compared, compared (sprintf "s.c IN (%s, %s)" a b)) met2;
+        map (fun (a, b) -> Compared, compared (sprintf "s.c BETWEEN %s AND %s" a b)) met2;
+        map (fun m -> Compared, compared (sprintf "s.c IS NOT NULL AND s.c = %s" m)) met;
+        map (fun m -> Made, made (sprintf "s.c + %s" m)) met;
+        map (fun m -> Made, made (sprintf "COALESCE(s.c, %s)" m)) met;
+        map (fun m -> Made, made (sprintf "IFNULL(%s, s.c)" m)) met;
+        map (fun m -> Made, made (sprintf "CASE WHEN k.k0 > 0 THEN s.c ELSE %s END" m)) met;
+        map (fun m -> Made, made (sprintf "CASE WHEN k.k0 > 0 THEN %s ELSE s.c END" m)) met;
+        map (fun m -> Made, sprintf "SELECT s.c AS x FROM @s AS s UNION SELECT %s FROM k" m) met;
       ]
     in
-    map3 (fun kind nullable query -> { column = { cname = "c"; kind; nullable }; query })
+    map3 (fun kind nullable (use, query) -> { column = { cname = "c"; kind; nullable }; use; query })
       (oneof_list kinds) bool use
 
-  let check { column; query } =
+  let check { column; use; query } =
     load [ "t", [ column ]; "k", known ];
     let with_table = [ "s", "t" ] in
     let offered =
@@ -837,22 +866,40 @@ module Relation_slot_order = struct
       | Some r -> Option.map (fun chosen -> r, chosen) (chosen r.relation_slots with_table)
       | None -> None
     in
-    match offered, compiled (substitute query with_table) with
-    | Some _, None -> QCheck2.Test.fail_report "unsound: the table is offered, the statement does not compile with it"
-    | None, None -> true
-    | None, Some _ -> QCheck2.Test.fail_report "incomplete: the statement compiles with the table, it is not offered"
-    | Some (r, chosen), Some with_table ->
+    let result (r : Syntax.result) =
+      match r.typed.schema with
+      | [ Attr a ] -> a.value.domain
+      | [] | [ Dynamic _ ] | _ :: _ :: _ -> QCheck2.Test.fail_report "one result column expected"
+    in
+    let same_kind a b =
+      match Relation_slot.kind_class a, Relation_slot.kind_class b with
+      | Some a, Some b -> Relation_slot.equal_kind_class a b
+      | Some _, None | None, (Some _ | None) -> false
+    in
+    match offered, compiled (substitute query with_table), use with
+    | Some _, None, (Compared | Made) -> QCheck2.Test.fail_report "unsound: the table is offered, the statement does not compile with it"
+    | None, None, (Compared | Made) -> true
+    | None, Some _, Compared -> QCheck2.Test.fail_report "incomplete: the statement compiles with the table, it is not offered"
+    | None, Some with_table, Made ->
+      let column = result (Stdlib.Option.get (compiled "SELECT s.c FROM t AS s")) in
+      if same_kind (result with_table) column then
+        QCheck2.Test.fail_reportf "incomplete: the value is %s, of the type of the column, the table is not offered"
+          (Type.show (result with_table))
+      else true
+    | Some (r, chosen), Some with_table, (Compared | Made) ->
       let (columns, params) = predicted_types r chosen in
       let real = List.map (function Attr a -> a.value.domain | Dynamic _ -> Type.depends Any) with_table.typed.schema in
-      (* A JSON document can be null where the column is known not to be NULL, see [Sql.value_domain]:
+      (* the same OCaml type: a literal kind is read as the kind it is a literal of.
+         A JSON document can be null where the column is known not to be NULL, see [Sql.value_domain]:
          with a slot it is known of the column before the column is known to be JSON. *)
       let same_type (a : Type.t) (b : Type.t) =
         Type.equal a b
-        || Type.equal_kind a.t b.t
-           && match b.t with
-              | Json -> true
-              | Int | UInt64 | Text | Blob | Float | Bool | Datetime | Decimal _ | Union _ | StringLiteral _
-              | FloatingLiteral _ | Json_path | One_or_all | Any | Row_field _ -> false
+        || same_kind a b
+           && (Type.equal_nullability a.nullability b.nullability
+               || match b.t with
+                  | Json -> true
+                  | Int | UInt64 | Text | Blob | Float | Bool | Datetime | Decimal _ | Union _ | StringLiteral _
+                  | FloatingLiteral _ | Json_path | One_or_all | Any | Row_field _ -> false)
       in
       if not (List.length columns = List.length real && List.for_all2 same_type columns real) then
         QCheck2.Test.fail_reportf "result types %s, with the table %s"
@@ -869,7 +916,7 @@ let test_relation_slot_oracle = [
     ~name:"relation slots agree with substituting every combination of tables"
     Relation_slot_oracle.gen Relation_slot_oracle.check);
   qcheck (QCheck2.Test.make ~count:5000 ~print:Relation_slot_order.show
-    ~name:"a column of a slot is compared as that column of a table is"
+    ~name:"a column of a slot is compared and makes values as that column of a table does"
     Relation_slot_order.gen Relation_slot_order.check);
 ]
 

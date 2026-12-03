@@ -12,6 +12,33 @@ module Name = struct
   let to_string name = name
 end
 
+type kind_class =
+  | Int_kind
+  | UInt64_kind
+  | Text_kind
+  | Blob_kind
+  | Float_kind
+  | Decimal_kind
+  | Bool_kind
+  | Datetime_kind
+  | Json_kind
+  | Enum_kind of string list
+[@@deriving eq]
+
+let kind_class (typ : Sql.Type.t) =
+  match typ.t with
+  | Int -> Some Int_kind
+  | UInt64 -> Some UInt64_kind
+  | Text | StringLiteral _ | Json_path | One_or_all -> Some Text_kind
+  | Blob -> Some Blob_kind
+  | Float | FloatingLiteral _ -> Some Float_kind
+  | Decimal _ -> Some Decimal_kind
+  | Bool -> Some Bool_kind
+  | Datetime -> Some Datetime_kind
+  | Json -> Some Json_kind
+  | Union { ctors; _ } -> Some (Enum_kind (Sql.Type.Enum_kind.Ctors.elements ctors))
+  | Any | Row_field _ -> None
+
 type order =
   | Comparable
   | Upper_bound
@@ -40,7 +67,24 @@ let unified binding order (types : Sql.Type.t list) =
       ask binding (Fits { column; order; kinds });
     fun (typ : Sql.Type.t) -> match typ.t with Any -> typ | _ -> { typ with t = Row_field column }
 
-type instance = { candidate : Relation_candidate.t }
+type index =
+  | Column of int
+  | Parameter of string
+[@@deriving eq]
+
+type evidence =
+  | Column_type of int * Sql.attr
+  | Parameter_type of string * (Sql.Type.t * Sql.Meta.t)
+[@@deriving json, jsonschema]
+
+let index = function
+  | Column_type (i, _) -> Column i
+  | Parameter_type (name, _) -> Parameter name
+
+type instance = {
+  candidate : Relation_candidate.t;
+  evidence : evidence list;
+}
 [@@deriving json, jsonschema]
 
 type rejection = { rejected : Relation_candidate.t; reason : string }
@@ -54,3 +98,4 @@ type t = {
 [@@deriving json, jsonschema]
 
 let instances t = fst t.instances :: snd t.instances
+let indices t = List.map index (fst t.instances).evidence

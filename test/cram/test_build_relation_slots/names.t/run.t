@@ -17,25 +17,25 @@ One statement for every slot name given:
   $ gen src type Type Src list t string
   $ grep -E '^  module Pick|^    let select|^    module [A-Za-z0-9_]+ = Sqlgg_slot' q.ml | sed -e 's/^ *//'
   module Pick_src = struct
-  let select db ~src:(__sqlgg_slot_src : Sqlgg_slot_src.t) ~key ~statuses callback =
+  let select db ~src:(__sqlgg_slot_src : ('i0, 'i1) Sqlgg_slot_src.t) ~key ~statuses callback =
   module Src = Sqlgg_slot_src
   module Pick_type = struct
-  let select db ~type_:(__sqlgg_slot_type : Sqlgg_slot_type.t) ~key ~statuses callback =
+  let select db ~type_:(__sqlgg_slot_type : ('i0, 'i1) Sqlgg_slot_type.t) ~key ~statuses callback =
   module Type_ = Sqlgg_slot_type
   module Pick_Type = struct
-  let select db ~type_:(__sqlgg_slot_Type : Sqlgg_slot_Type.t) ~key ~statuses callback =
+  let select db ~type_:(__sqlgg_slot_Type : ('i0, 'i1) Sqlgg_slot_Type.t) ~key ~statuses callback =
   module Type_ = Sqlgg_slot_Type
   module Pick_Src = struct
-  let select db ~src:(__sqlgg_slot_Src : Sqlgg_slot_Src.t) ~key ~statuses callback =
+  let select db ~src:(__sqlgg_slot_Src : ('i0, 'i1) Sqlgg_slot_Src.t) ~key ~statuses callback =
   module Src = Sqlgg_slot_Src
   module Pick_list = struct
-  let select db ~list:(__sqlgg_slot_list : Sqlgg_slot_list.t) ~key ~statuses callback =
+  let select db ~list:(__sqlgg_slot_list : ('i0, 'i1) Sqlgg_slot_list.t) ~key ~statuses callback =
   module List0 = Sqlgg_slot_list
   module Pick_t = struct
-  let select db ~t:(__sqlgg_slot_t : Sqlgg_slot_t.t) ~key ~statuses callback =
+  let select db ~t:(__sqlgg_slot_t : ('i0, 'i1) Sqlgg_slot_t.t) ~key ~statuses callback =
   module T = Sqlgg_slot_t
   module Pick_string = struct
-  let select db ~string:(__sqlgg_slot_string : Sqlgg_slot_string.t) ~key ~statuses callback =
+  let select db ~string:(__sqlgg_slot_string : ('i0, 'i1) Sqlgg_slot_string.t) ~key ~statuses callback =
   module String = Sqlgg_slot_string
 
 The respelled argument and module work together:
@@ -43,7 +43,7 @@ The respelled argument and module work together:
   $ cp ../../print_impl.ml .
   $ ocamlfind ocamlc -package unix,sqlgg.traits -I . -linkpkg -o run.exe print_impl.ml q.ml run.ml
   $ ./run.exe | grep -F '[SQL]'
-  [SQL] SELECT s.id FROM `tags` AS s WHERE s.id = 5 AND s.status IN ('a', 'b')
+  [SQL] SELECT s.id FROM `users` AS s WHERE s.id = 5 AND s.status IN ('a', 'b')
 
 The code of the statement never sees the name of a slot: the relations are declared in a module
 of a name of its own, which gets the name of the slot only after that code, and the chosen relation

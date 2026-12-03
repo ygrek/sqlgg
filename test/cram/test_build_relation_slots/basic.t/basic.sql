@@ -1,5 +1,6 @@
 CREATE TABLE users (id INT NOT NULL, name TEXT);
-CREATE TABLE drafts (id INT NOT NULL, name TEXT, title TEXT NOT NULL);
+CREATE TABLE drafts (id INT, name TEXT NOT NULL);
+CREATE TABLE external (id TEXT NOT NULL, name TEXT);
 CREATE TABLE logs (msg TEXT NOT NULL);
 
 -- @count_from

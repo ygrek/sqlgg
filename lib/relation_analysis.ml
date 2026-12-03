@@ -41,10 +41,7 @@ let run ~evaluate select =
       let (has, others) =
         List.partition_map (function
           | Has { pos; _ } as demand -> Either.Left (pos, demand)
-          | Fits { column; order = Upper_bound | Lower_bound; kinds = _ } ->
-            unsupported ~at:slot.pos "a value made of column %s of a relation slot and of something else is not supported yet"
-              column.column
-          | Lacks _ | Fits { order = Comparable; _ } as demand -> Either.Right demand)
+          | Lacks _ | Fits _ as demand -> Either.Right demand)
           evaluation.demands
       in
       List.map snd (List.stable_sort (fun (a, _) (b, _) -> Pos.compare a b) has) @ others
@@ -55,7 +52,7 @@ let run ~evaluate select =
       let meets = function
         | Has { column; pos = _ } -> ignore (value column : Type.t)
         | Lacks column -> if Schema.exists columns column.column then fail "duplicate attribute : %s" column.column
-        | Fits { column; order = Comparable | Upper_bound | Lower_bound; kinds } ->
+        | Fits { column; order; kinds } ->
           (* the kinds are unified as they are with a column of a table *)
           let unified =
             List.map (function
@@ -63,9 +60,23 @@ let run ~evaluate select =
               | kind -> Type.depends kind)
               kinds
           in
-          if Option.is_none (Type.common_subtype unified) then
-            fail "column %s does not unify, as %s" column.column
+          let of_value common =
+            match Option.map kind_class (common unified), kind_class (value column) with
+            | Some (Some value), Some own -> equal_kind_class value own
+            | (Some _ | None), (Some _ | None) -> false
+          in
+          let fits =
+            match order with
+            | Comparable -> Option.is_some (Type.common_subtype unified)
+            | Upper_bound -> of_value Type.common_supertype
+            | Lower_bound -> of_value Type.common_subtype
+          in
+          if not fits then
+            fail "column %s does not unify, as %s%s" column.column
               (String.concat ", " (List.map (fun (typ : Type.t) -> Type.show_kind typ.t) unified))
+              (match order with
+               | Comparable -> ""
+               | Upper_bound | Lower_bound -> ", into a value of its type")
       in
       match List.iter meets asked with
       | () -> Either.Left candidate
@@ -104,27 +115,55 @@ let run ~evaluate select =
       in
       { a with domain = { t; nullability }; meta }
     in
-    (* the types of the statement have to be the same whatever relation is chosen *)
-    let same_for_all ~at ~what (a : attr) =
-      let chosen = instantiate relation a in
-      if List.for_all (fun other -> [%eq: Type.t * Meta.t] ((instantiate other a).domain, (instantiate other a).meta) (chosen.domain, chosen.meta)) others
-      then chosen
-      else unsupported ~at "the type of %s depends on the relation chosen for @%s, not supported yet" what (Name.to_string slot.value)
-    in
-    let rec same_for_all_vars vars =
-      let typed ~at ~what (typ, meta) = let a = same_for_all ~at ~what (unnamed_attribute ~meta typ) in a.domain, a.meta in
-      let param ((p : Type.t param), meta) =
-        let (typ, meta) = typed ~at:p.id.pos ~what:(Option.map_default (sprintf "parameter @%s") "this parameter" p.id.value) (p.typ, meta) in
-        { p with typ }, meta
-      in
+    (* the statement as it is with the first relation *)
+    let first_instance = instantiate relation in
+    let rec first_instance_vars vars =
+      let typed (typ, meta) = let a = first_instance (unnamed_attribute ~meta typ) in a.domain, a.meta in
+      let param ((p : Type.t param), meta) = let (typ, meta) = typed (p.typ, meta) in { p with typ }, meta in
       List.map (function
         | Single (p, meta) -> let (p, meta) = param (p, meta) in Single (p, meta)
         | SingleIn (p, meta) -> let (p, meta) = param (p, meta) in SingleIn (p, meta)
         | TupleList (id, Where_in ({ value = (types, kind); _ } as located)) ->
-          TupleList (id, Where_in { located with value = (List.map (typed ~at:id.pos ~what:"the values of this list") types, kind) })
+          TupleList (id, Where_in { located with value = (List.map typed types, kind) })
         | TupleList (_, (Insertion _ | ValueRows _)) | ChoiceIn _ | Choice _ | DynamicSelect _ | DynamicSelectJoin _
-        | OptionActionChoice _ | SharedVarsGroup _ | RelationSlot _ as v -> map_sub_vars same_for_all_vars v)
+        | OptionActionChoice _ | SharedVarsGroup _ | RelationSlot _ as v -> map_sub_vars first_instance_vars v)
         vars
+    in
+
+    (* A type the relations do not agree on is an index of the slot: a result column or a named parameter *)
+    let dependent =
+      let unnamed pos = Error (pos, "name this parameter, its type depends on a relation slot") in
+      let listed pos = Error (pos, "the type of the values of this list depends on a relation slot, not supported yet") in
+      let typed =
+        List.mapi (fun i a -> Ok (Column i), a) (schema_of_columns evaluation.schema)
+        @ List.concat_map (function
+            | Single ({ id = { value = Some name; _ }; typ }, meta) -> [ Ok (Parameter name), unnamed_attribute ~meta typ ]
+            | Single ({ id = { value = None; pos }; typ }, meta) -> [ unnamed pos, unnamed_attribute ~meta typ ]
+            | SingleIn ({ id; typ }, meta) -> [ listed id.pos, unnamed_attribute ~meta typ ]
+            | TupleList (id, Where_in { value = (types, _); _ }) ->
+              List.map (fun (typ, meta) -> listed id.pos, unnamed_attribute ~meta typ) types
+            | TupleList (_, (Insertion _ | ValueRows _)) | ChoiceIn _ | Choice _ | DynamicSelect _ | DynamicSelectJoin _
+            | OptionActionChoice _ | SharedVarsGroup _ | RelationSlot _ -> [])
+            (all_vars evaluation.vars)
+      in
+      List.unique ~cmp:(fun (i, _) (j, _) -> equal_index i j)
+        (List.filter_map (fun (place, (a : attr)) ->
+          let instances = List.map (fun relation -> let a = instantiate relation a in a.domain, a.meta) (relation :: others) in
+          match List.unique ~cmp:[%eq: Type.t * Meta.t] instances, place with
+          | ([] | [ _ ]), (Ok _ | Error _) -> None
+          | _ :: _ :: _, Ok index -> Some (index, a)
+          | _ :: _ :: _, Error (pos, reason) -> unsupported ~at:pos "%s" reason)
+          typed)
+    in
+    let instance relation : instance =
+      { candidate = relation;
+        evidence =
+          List.map (fun (index, a) ->
+            let a = instantiate relation a in
+            match index with
+            | Column i -> Column_type (i, a)
+            | Parameter name -> Parameter_type (name, (a.domain, a.meta)))
+            dependent }
     in
     (* the columns every relation has, under the alias of the slot *)
     let offered =
@@ -143,13 +182,13 @@ let run ~evaluate select =
         { evaluation with
           schema =
             List.map (function
-              | Attr a -> Attr { a with value = same_for_all ~at:a.pos ~what:(sprintf "column %s" a.value.name) a.value }
+              | Attr a -> Attr { a with value = first_instance a.value }
               | Dynamic _ as dynamic -> dynamic)
               evaluation.schema;
-          vars = same_for_all_vars evaluation.vars };
+          vars = first_instance_vars evaluation.vars };
       relation_slots =
         [ { name = slot.value;
-            instances = ({ candidate = relation }, List.map (fun candidate -> { candidate }) others);
+            instances = (instance relation, List.map instance others);
             rejections } ];
       scope =
         List.map (fun ((t : table_name), columns) ->
@@ -158,4 +197,4 @@ let run ~evaluate select =
             (List.find_map (fun ((alias : table_name), common) ->
               if String.equal alias.tn t.tn then Some common else None)
               offered));
-      first_instance = (fun typ -> (instantiate relation (unnamed_attribute typ)).domain) }
+      first_instance = (fun typ -> (first_instance (unnamed_attribute typ)).domain) }

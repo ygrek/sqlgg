@@ -250,7 +250,7 @@ let emit_row_binder name emit_body =
   output "in";
   name
 
-let output_schema_binder_labeled ~src schema =
+let output_schema_binder_labeled ~get_column ~src schema =
   let cols = schema_to_columns schema in
   let args = idents_of_attrs ~prefix:"r" (List.map (fun { value; _ } -> value) cols) in
   emit_row_binder "invoke_callback" (fun () ->
@@ -261,7 +261,7 @@ let output_schema_binder_labeled ~src schema =
           output "%s" (format_labeled_param arg (get_column index attr))))
         (List.combine args cols)))
 
-let output_select1_cb ~src schema =
+let output_select1_cb ~get_column ~src schema =
   let cols = schema_to_columns schema in
   emit_row_binder "get_row" (fun () ->
     match !line_directives with
@@ -827,7 +827,7 @@ let render_cond ~ctor_of ~deps_of cond body =
 let relation_chosen name = sprintf "__sqlgg_slot_%s" name
 let relation_module name = sprintf "Sqlgg_slot_%s" name
 
-(* The relation chosen for a slot is a record: see [emit_relation_module] *)
+(* The relation chosen for a slot is a record, as a column of a dynamic select is: see [emit_relation_module] *)
 let relation_field name field = sprintf "%s.%s.%s" (relation_chosen name) (relation_module name) field
 
 let make_sql ~to_literal ~join_ctors l =
@@ -1077,8 +1077,23 @@ end = struct
     List.map2 (fun slot (label, home) -> { slot; label; home = String.capitalize_ascii home }) slots (List.combine args homes)
 end
 
-(* The relations of a slot: a record each, of the SQL of the relation *)
+let apply_type name = function
+  | [] -> name
+  | [ x ] -> x ^ " " ^ name
+  | l -> "(" ^ String.concat ", " l ^ ") " ^ name
+
+let relation_provider (stmt : Query.t) index =
+  List.find_opt (fun slot -> List.exists (Relation_slot.equal_index index) (Relation_slot.indices slot)) stmt.relation_slots
+
+(* The relations of a slot: a record each, of the SQL of the relation and of how to read a column
+   and to bind a parameter of a type that depends on the relation. The types are left to be inferred. *)
 let emit_relation_module (slot : Relation_slot.t) =
+  let value name = sprintf "__sqlgg_param_%s" name in
+  let supported ~what typ meta find =
+    match resolve_codec find typ meta with
+    | Enum_codec _ -> fail "%s depends on a relation slot and is an enum, not supported yet" what
+    | Builtin_codec _ | Custom_codec _ -> ()
+  in
   let sql_name (name : Sql.table_name) =
     let ident s =
       match !Dialect.selected with
@@ -1088,9 +1103,32 @@ let emit_relation_module (slot : Relation_slot.t) =
     String.concat "." (List.map ident (option_list name.db @ [ name.tn ]))
   in
   emit_module (relation_module (relation_name slot)) (fun () ->
-    output "type t = { sql : string }";
+    output "type %s = {" (apply_type "t" (List.mapi (fun k _ -> sprintf "'i%d" k) (Relation_slot.indices slot)));
+    indented (fun () ->
+      output "sql : string;";
+      List.iteri (fun k -> function
+        | Relation_slot.Column i -> output "get_%d : T.row -> int -> 'i%d;" i k
+        | Parameter n -> output "bind_%s : T.params -> 'i%d -> unit;" n k)
+        (Relation_slot.indices slot));
+    output "}";
     List.iter (fun (inst : Relation_slot.instance) ->
-      output "let %s = { sql = %s }" inst.candidate.builder (quote (sql_name (fst inst.candidate.table))))
+      output "let %s =" inst.candidate.builder;
+      indented (fun () ->
+        output "{";
+        indented (fun () ->
+          output "sql = %s;" (quote (sql_name (fst inst.candidate.table)));
+          List.iter (function
+            | Relation_slot.Column_type (i, attr) ->
+              supported ~what:(sprintf "column %s" attr.name) attr.domain attr.meta codec_get_column;
+              output "get_%d = (fun row idx -> %s);" i (format_get_column ~row:"row" ~idx:"idx" attr)
+            | Parameter_type (n, (typ, meta)) ->
+              supported ~what:(sprintf "parameter @%s" n) typ meta codec_set_param;
+              output "bind_%s = (fun p %s ->" n (value n);
+              indented (fun () ->
+                set_param ~meta 0 (make_param ~id:(dummy_loc (Some (value n))) ~typ);
+                output "());"))
+            inst.evidence);
+        output "}"))
       (Relation_slot.instances slot))
 
 let emit_sql_with_subst subst (stmt : Query.t) sql_pieces =
@@ -1112,7 +1150,8 @@ let emit_sql_with_subst subst (stmt : Query.t) sql_pieces =
     output "in";
     "__sqlgg_sql"
 
-let generate_stmt ?(emit = gen_func ~dynamic_infos:[]) ~return_expr ~module_kind ({ stmt; _ } as q : Query.named) =
+let generate_stmt ?(emit = gen_func ~dynamic_infos:[]) ?(get_column = get_column) ?(params_binder = output_params_binder)
+    ~return_expr ~module_kind ({ stmt; _ } as q : Query.named) =
   if not (supports_module_kind module_kind stmt) then () else
   emit ~module_kind q @@ fun c ->
   let empty_exec_result =
@@ -1130,11 +1169,11 @@ let generate_stmt ?(emit = gen_func ~dynamic_infos:[]) ~return_expr ~module_kind
     | _ ->
       select_func_of_kind stmt.kind,
       match module_kind, stmt.kind with
-      | (`Direct | `Fold | `List), Stmt.Select (`Zero_one | `One) -> output_select1_cb ~src:stmt.src stmt.schema
-      | _ -> output_schema_binder_labeled ~src:stmt.src stmt.schema
+      | (`Direct | `Fold | `List), Stmt.Select (`Zero_one | `One) -> output_select1_cb ~get_column ~src:stmt.src stmt.schema
+      | _ -> output_schema_binder_labeled ~get_column ~src:stmt.src stmt.schema
   in
   let unprepared = can_execute_unprepared stmt in
-  let params_binder_name = if unprepared then "" else output_params_binder ~src:stmt.src stmt.vars in
+  let params_binder_name = if unprepared then "" else params_binder ~src:stmt.src stmt.vars in
   c.c_init ();
   let callback =
     c.c_callback
@@ -1359,17 +1398,39 @@ let generate_relation_slot_modules ~return_expr stmts =
           ~modules_taken:(List.map relation_module names @ List.map module_kind_name kinds)
       in
       let emit ~module_kind (_ : Query.named) body =
+        let indices = List.concat_map (fun { Relation.slot; _ } -> Relation_slot.indices slot) relations in
+        let type_variable index = sprintf "'i%d" (fst (List.findi (fun _ -> Relation_slot.equal_index index) indices)) in
         emit_func ~name:"select" ~has_callback:(has_row_callback stmt || module_kind = `Single) ~module_kind stmt body
           ~format_input:(fun v ->
             match List.find_opt (fun { Relation.slot; _ } -> String.equal v (relation_name slot)) relations with
-            | Some { label; _ } -> sprintf "~%s:(%s : %s.t)" label (relation_chosen v) (relation_module v)
+            | Some { slot; label; _ } ->
+              sprintf "~%s:(%s : %s)" label (relation_chosen v)
+                (apply_type (relation_module v ^ ".t") (List.map type_variable (Relation_slot.indices slot)))
             | None -> format_func_input ~dyn_annot:identity [] v)
+      in
+      (* a type that depends on the relation is read and bound by the relation chosen *)
+      let provided index field =
+        Option.map (fun slot -> relation_field (relation_name slot) field) (relation_provider stmt index)
+      in
+      let get_column index attr =
+        match provided (Relation_slot.Column index) (sprintf "get_%d" index) with
+        | Some getter -> sprintf "(%s stmt %d)" getter index
+        | None -> get_column index attr
+      in
+      let params_binder ~src vars =
+        let vars = exclude_in_vars vars in
+        let leaf ~meta index (p : Type.t param) =
+          match Stdlib.Option.bind p.id.value (fun n -> provided (Relation_slot.Parameter n) ("bind_" ^ n)) with
+          | Some bind -> output "%s p %s;" bind (show_param_name p index)
+          | None -> set_param ~meta index p
+        in
+        emit_set_params ~count:(eval_count_params vars) (fun () -> List.iteri (set_var ~src ~leaf) vars)
       in
       empty_line ();
       emit_module (String.capitalize_ascii name) (fun () ->
         List.iter (fun { Relation.slot; _ } -> emit_relation_module slot) relations;
         empty_line ();
-        let generate = generate_stmt ~emit ~return_expr in
+        let generate = generate_stmt ~emit ~get_column ~params_binder ~return_expr in
         generate ~module_kind:`Direct q;
         List.iter (fun module_kind ->
           emit_module_annotated (module_kind_name module_kind) (fun () -> generate ~module_kind q))

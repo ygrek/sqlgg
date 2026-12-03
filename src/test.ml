@@ -2978,23 +2978,25 @@ let list_kinds sql =
     | OptionActionChoice _ | SharedVarsGroup _ | RelationSlot _ -> None) (all_vars (Syntax.parse sql).typed.vars)
 
 let test_relation_slot_analysis = [
-  "COUNT(1) accepts every table" >:: with_schema
+  "COUNT(1) accepts every table and depends on nothing" >:: with_schema
     [ "CREATE TABLE a (id INT)"; "CREATE TABLE b (x TEXT)" ] (fun () ->
       let slot = analysed "SELECT COUNT(1) AS n FROM @s AS s" in
-      assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_b" ] (accepted slot));
-  "a selected column filters by name" >:: with_schema
-    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, y TEXT)"; "CREATE TABLE c (x INT)" ] (fun () ->
+      assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_b" ] (accepted slot);
+      assert_equal [] (Relation_slot.indices slot));
+  "a selected column filters by name and becomes an index when its type varies" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT)"; "CREATE TABLE c (x INT)" ] (fun () ->
       let slot = analysed "SELECT s.id FROM @s AS s" in
       assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_b" ] (accepted slot);
+      assert_equal [ Relation_slot.Column 0 ] (Relation_slot.indices slot);
       assert_equal ~printer:(String.concat "; ") [ "table_c: missing attribute : id" ] (rejections slot));
-  "a type that depends on the relation chosen is not supported yet" >:: with_schema
-    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT)"; "CREATE TABLE c (id TEXT NOT NULL)" ] (fun () ->
-      List.iter (fun sql ->
-        match Syntax.parse sql with
-        | _ -> assert_failure ("expected to be rejected: " ^ sql)
-        | exception Prelude.At (_, Relation_slot.Unsupported _) -> ())
-        [ "SELECT s.id FROM @s AS s";
-          "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id = @id" ]);
+  "a column of the same type everywhere is not an index" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, y TEXT)" ] (fun () ->
+      let slot = analysed "SELECT s.id FROM @s AS s" in
+      assert_equal [] (Relation_slot.indices slot));
+  "a parameter compared with a varying column is an index" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id TEXT NOT NULL)" ] (fun () ->
+      let slot = analysed "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id = @id" in
+      assert_equal [ Relation_slot.Parameter "id" ] (Relation_slot.indices slot));
   "several slots in one statement are not supported yet" >:: with_schema
     [ "CREATE TABLE a (id INT NOT NULL)" ] (fun () ->
       List.iter (fun sql ->
@@ -3005,6 +3007,7 @@ let test_relation_slot_analysis = [
   "the values of a list typed the same by every relation keep that type" >:: with_schema
     [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x TEXT)" ] (fun () ->
       let sql = "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id IN @ids" in
+      assert_equal [] (Relation_slot.indices (analysed sql));
       assert_equal ~printer:(String.concat ", ") [ "Int" ] (list_kinds sql));
   "the values of a list typed differently by two relations are not supported" >:: with_schema
     [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id TEXT NOT NULL)" ] (fun () ->
@@ -3015,14 +3018,14 @@ let test_relation_slot_analysis = [
     [ "CREATE TABLE a (id INT NOT NULL, x INT NOT NULL, y INT NOT NULL)" ] (fun () ->
       assert_equal ~printer:(String.concat ", ") [ "table_a" ]
         (accepted (analysed "SELECT a.id FROM @a AS a WHERE (a.x, a.y) IN @pairs")));
-  "a value made of a column and something else is not supported yet" >:: with_schema
+  "a value made of a column and something else is of the column type, or the relation is not offered" >:: with_schema
     [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id TEXT NOT NULL)"; "CREATE TABLE c (id DECIMAL(10,2) NOT NULL)" ]
     (fun () ->
-      List.iter (fun sql ->
-        match Syntax.parse sql with
-        | _ -> assert_failure ("expected to be rejected: " ^ sql)
-        | exception Prelude.At (_, Relation_slot.Unsupported _) -> ())
-        [ "SELECT s.id + 1 AS x FROM @s AS s"; "SELECT s.id FROM @s AS s UNION SELECT 1" ];
+      let slot = analysed "SELECT s.id + 1 AS x FROM @s AS s" in
+      assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_c" ] (accepted slot);
+      assert_equal [ Relation_slot.Column 0 ] (Relation_slot.indices slot);
+      assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_c" ]
+        (accepted (analysed "SELECT s.id FROM @s AS s UNION SELECT 1"));
       assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_b"; "table_c" ]
         (accepted (analysed "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id IS NOT NULL")));
   "a column referenced without a table is not a column of the relation" >:: with_schema
@@ -3037,6 +3040,7 @@ let test_relation_slot_analysis = [
     (fun () ->
       List.iter (fun sql ->
         let r = Syntax.parse sql in
+        assert_equal ~msg:sql [] (List.concat_map Relation_slot.indices r.relation_slots);
         match r.typed.schema with
         | [ Attr { value = { domain = { t = Int; nullability = Nullable }; _ }; pos = _ } ] -> ()
         | _ -> assert_failure (sql ^ ": expected a nullable INT"))
@@ -3044,9 +3048,10 @@ let test_relation_slot_analysis = [
           "SELECT s.id FROM @s AS s RIGHT JOIN logs ON s.id = logs.n";
           "SELECT s.id FROM logs LEFT JOIN (logs AS g JOIN @s AS s ON s.id = g.n) ON g.n = logs.n" ]);
   "a slot inside a CTE is bound like any other" >:: with_schema
-    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x TEXT)" ] (fun () ->
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id TEXT NOT NULL)" ] (fun () ->
       let slot = analysed "WITH c AS (SELECT s.id FROM @s AS s) SELECT c.id FROM c" in
-      assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_b" ] (accepted slot));
+      assert_equal ~printer:(String.concat ", ") [ "table_a"; "table_b" ] (accepted slot);
+      assert_equal [ Relation_slot.Column 0 ] (Relation_slot.indices slot));
   "a slot of a reusable query used as a CTE is not supported" >:: with_schema
     [ "CREATE TABLE a (id INT NOT NULL)" ] (fun () ->
       let reusable = "SELECT s.id FROM @s AS s" in
@@ -3073,7 +3078,9 @@ let test_relation_slot_analysis = [
           sprintf "SELECT a.id FROM a ORDER BY %s" sub;
           sprintf "SELECT GROUP_CONCAT(a.x ORDER BY %s) AS xs FROM a" sub;
           sprintf "SELECT CASE WHEN a.id = %s THEN 1 ELSE 0 END AS c FROM a" sub;
+          sprintf "SELECT COALESCE(%s, 0) AS m FROM a" sub;
           sprintf "SELECT t.m FROM (SELECT %s AS m FROM a) t" sub;
+          sprintf "SELECT a.id FROM a UNION SELECT %s" sub;
           sprintf "WITH c AS (SELECT %s AS m FROM a) SELECT c.m FROM c" sub ];
       match Syntax.parse (sprintf "SELECT a.id FROM a WHERE (%s, a.x) IN @pairs" sub) with
       | _ -> assert_failure "the left part of a tuple list is not substituted, a slot there has to be rejected"

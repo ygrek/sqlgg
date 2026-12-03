@@ -8,6 +8,21 @@ module Name : sig
   val to_string : t -> string
 end
 
+type kind_class =
+  | Int_kind
+  | UInt64_kind
+  | Text_kind
+  | Blob_kind
+  | Float_kind
+  | Decimal_kind
+  | Bool_kind
+  | Datetime_kind
+  | Json_kind
+  | Enum_kind of string list
+[@@deriving eq]
+
+val kind_class : Sql.Type.t -> kind_class option
+
 (** What is asked of the kind of a column of a slot unified with other kinds,
     in the order of kinds ([Sql.Type.order_kind]) *)
 type order =
@@ -36,13 +51,28 @@ val ask : binding -> demand -> unit
     whether they fit is known when a relation is chosen. *)
 val unified : binding -> order -> Sql.Type.t list -> Sql.Type.t -> Sql.Type.t
 
-type instance = { candidate : Relation_candidate.t }
+type index =
+  | Column of int
+  | Parameter of string
+
+val equal_index : index -> index -> bool
+
+type evidence =
+  | Column_type of int * Sql.attr
+  | Parameter_type of string * (Sql.Type.t * Sql.Meta.t)
+[@@deriving json, jsonschema]
+
+val index : evidence -> index
+
+type instance = {
+  candidate : Relation_candidate.t;
+  evidence : evidence list;
+}
 [@@deriving json, jsonschema]
 
 type rejection = { rejected : Relation_candidate.t; reason : string }
 [@@deriving json, jsonschema]
 
-(** A slot of a statement, with the relations that fit it *)
 type t = {
   name : Name.t;
   instances : instance * instance list;
@@ -51,3 +81,5 @@ type t = {
 [@@deriving json, jsonschema]
 
 val instances : t -> instance list
+
+val indices : t -> index list
