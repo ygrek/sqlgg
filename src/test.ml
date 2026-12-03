@@ -415,6 +415,27 @@ let test_manual_param = [
   ];
 ]
 
+let test_param_name_kinds =
+  let accepted sql = tt_schema_only sql [attr' "" Int] in
+  [
+  tt "CREATE TABLE name_kinds (i INT NOT NULL, n INT NOT NULL)" [] [];
+  wrong "SELECT 1 FROM name_kinds WHERE i = @x OR i IN @x";
+  wrong "SELECT 1 FROM name_kinds WHERE i = @x AND (i, n) IN @x";
+  wrong "SELECT 1 FROM name_kinds WHERE i IN @x AND (i, n) IN @x";
+  wrong "SELECT 1 FROM name_kinds WHERE i = @x AND n = @x { A { 1 } | B { 2 } }";
+  wrong "SELECT 1 FROM name_kinds WHERE i = @x AND { n = @x }?";
+  wrong "SELECT 1 FROM name_kinds WHERE { i = @x }? AND n IN @x";
+  wrong "SELECT 1 FROM name_kinds WHERE (i, n) IN @x AND { i = @x }?";
+  accepted "SELECT 1 FROM name_kinds WHERE i = @x AND n = @x";
+  accepted "SELECT 1 FROM name_kinds WHERE i IN @x AND n NOT IN @x";
+  accepted "SELECT 1 FROM name_kinds WHERE @a IN @x";
+  accepted "SELECT 1 FROM name_kinds WHERE { i IN @x }?";
+  accepted "SELECT 1 FROM name_kinds WHERE { i = @x }? AND { n = @x }?";
+  accepted "SELECT 1 FROM name_kinds WHERE { i = @a AND n = @b }? AND i = @b";
+  accepted "SELECT 1 FROM name_kinds WHERE @x { A { i = @x } | B { TRUE } }";
+  accepted "SELECT 1 FROM name_kinds WHERE i = @x AND @c { A { n IN @x } | B { TRUE } }";
+  ]
+
 let test_left_join = [
   tt "CREATE TABLE account_types ( type_id INT NOT NULL PRIMARY KEY, type_name VARCHAR(255) NOT NULL )" [] [];
   tt "CREATE TABLE users (id INT NOT NULL, user_id INT NOT NULL PRIMARY KEY, name VARCHAR(255), email VARCHAR(255), account_type_id INT NULL, FOREIGN KEY (account_type_id) REFERENCES account_types(type_id))" [][];
@@ -428,6 +449,88 @@ let test_coalesce = [
   tt "SELECT COALESCE(x, null, null) as x FROM test8" [attr' ~nullability:Nullable "x" Int;] [];
   tt "SELECT COALESCE(x, coalesce(null, null, 75, null), null) as x FROM test8" [attr' ~nullability:Strict "x" Int;] [];
 ]
+
+let test_recursive_bidirectional_inference =
+  let check_nested_params name sql expected =
+    name >:: (fun () ->
+      let stmt = parse sql in
+      let rec collect_params vars =
+        List.concat_map (function
+          | Single (p, _) | SingleIn (p, _) -> [ p ]
+          | (ChoiceIn _ | OptionActionChoice _ | SharedVarsGroup _ | Choice _
+            | DynamicSelect _ | DynamicSelectJoin _ | TupleList _) as v -> collect_params (sub_vars v)) vars
+      in
+      assert_equal
+        ~msg:"nested params"
+        ~cmp:cmp_params
+        ~printer:show_params
+        expected
+        (collect_params stmt.vars))
+  in
+  Type.[
+  tt "CREATE TABLE infer_nested (i INT NOT NULL, n INT NULL)" [] [];
+  tt "SELECT i FROM infer_nested WHERE i = @a + @b"
+    [attr' "i" Int ~extra:[NotNull]]
+    [named "a" Int; named "b" Int];
+  tt "SELECT i FROM infer_nested WHERE i = COALESCE(@a, @b)"
+    [attr' "i" Int ~extra:[NotNull]]
+    [named "a" Int; named "b" Int];
+  tt "UPDATE infer_nested SET i = @a + @b"
+    []
+    [named "a" Int; named "b" Int];
+  tt "INSERT INTO infer_nested(i) SELECT COALESCE(@a, @b)"
+    []
+    [named "a" Int; named "b" Int];
+  tt {|
+    SELECT i FROM infer_nested
+    WHERE i = CASE WHEN i > 0 THEN @positive ELSE @negative END
+  |}
+    [attr' "i" Int ~extra:[NotNull]]
+    [named "positive" Int; named "negative" Int];
+  tt "SELECT CASE WHEN i > 0 THEN @positive ELSE @negative END FROM infer_nested"
+    [attr' "" Any ~nullability:(Depends)]
+    [named "positive" Any; named "negative" Any];
+  tt "SELECT i FROM infer_nested WHERE n = @a + @b"
+    [attr' "i" Int ~extra:[NotNull]]
+    [named "a" Int; named "b" Int];
+  tt "SELECT i FROM infer_nested WHERE i = IFNULL(@a, @b + @c)"
+    [attr' "i" Int ~extra:[NotNull]]
+    [named "a" Int; named "b" Int; named "c" Int];
+  tt "SELECT i FROM infer_nested WHERE i = @y + 1.5"
+    [attr' "i" Int ~extra:[NotNull]]
+    [named "y" Float];
+  tt "SELECT i FROM infer_nested WHERE n = CASE WHEN i > 0 THEN @p ELSE NULL END"
+    [attr' "i" Int ~extra:[NotNull]]
+    [named_nullable "p" Int];
+  tt "CREATE TABLE infer_nested_default (n INT NULL DEFAULT 0)" [] [];
+  check_nested_params "expected column type reaches set-default body"
+    "UPDATE infer_nested_default SET n = { @a + @b }??"
+    [named_nullable "a" Int; named_nullable "b" Int];
+  check_nested_params "expected type reaches choice bodies" {|
+      SELECT i FROM infer_nested
+      WHERE i = @choice {
+        A { @a }
+      | B { @b }
+      }
+    |}
+    [named "a" Int; named "b" Int];
+  check_nested_params "expected Bool reaches option action body"
+    "SELECT i FROM infer_nested WHERE { @enabled }?"
+    [named "enabled" Bool];
+  tt "SELECT JSON_ARRAY(@scope)"
+    [attr' "" Json]
+    [named "scope" Any];
+  tt "SELECT JSON_SET(JSON_OBJECT(), '$.id', @id)"
+    [attr' "" Json]
+    [named "id" Any];
+  wrong "SELECT i FROM infer_nested WHERE i = COALESCE(@a :: Text, @b)";
+  tt "SELECT i FROM infer_nested WHERE i = COALESCE(@a :: Int Null, @b)"
+    [attr' "i" Int ~extra:[NotNull]]
+    [named_nullable "a" Int; named_nullable "b" Int];
+  tt "SELECT i FROM infer_nested WHERE i = (SELECT @nested)"
+    [attr' "i" Int ~extra:[NotNull]]
+    [named "nested" Any];
+  ]
 
 let test_primary_strict = [
   tt "CREATE TABLE test9 (x BIGINT UNSIGNED PRIMARY KEY)" [] [];
@@ -3134,8 +3237,10 @@ let run () =
     "JOIN result columns" >:: test_join_result_cols;
     "enum" >::: test_enum;
     "manual_param" >::: test_manual_param;
+    "param_name_kinds" >::: test_param_name_kinds;
     "test_left_join" >::: test_left_join;
     "test_coalesce" >::: test_coalesce;
+    "test_recursive_bidirectional_inference" >::: test_recursive_bidirectional_inference;
     "test_primary_strict" >::: test_primary_strict;
     "test_not_null_default_field" >::: test_not_null_default_field;
     "test_update_join" >::: test_update_join;

@@ -756,7 +756,7 @@ and 't func =
   | Quantified_comparison of { op: comparison_op; quantifier: quantifier }
   | Logical of logical_op
   | Negation
-  | Arith of 't  (* 'a -> 'a -> t *)
+  | Arith of 't option (* 'a -> 'a -> t *)
   | Membership (* 'a -> { 'a }+ -> bool *)
   | Range  (* 'a -> 'a -> 'a -> bool *)
   | Like (* text -> text -> bool *)
@@ -786,8 +786,8 @@ and case = {
 and in_tuple_list = { exprs: expr list; param_id: param_id; kind_in_tuple_list: in_or_not_in; }
 and expr =
   | Value of Type.t collated (** literal value *)
-  | Param of Source_type.t param * Meta.t
-  | Inparam of Source_type.t param * Meta.t
+  | Param of Source_type.t option param * Meta.t
+  | Inparam of param_id * Meta.t
   | Choices of param_id * expr choices
   | InChoice of param_id * in_or_not_in * expr
   | Fun of Source_type.t fun_
@@ -864,7 +864,7 @@ let signature kind arity =
 
 let source_fun_kind_to_infer = function
   | Ret t -> Ret (Source_type.to_infer_type t)
-  | Arith t -> Arith (Source_type.to_infer_type t)
+  | Arith t -> Arith (Option.map Source_type.to_infer_type t)
   | Agg (Self | Count | Avg | With_order _)
   | Null_handling _ | Comparison _ | Quantified_comparison _
   | Logical _ | Negation | F _
@@ -1353,7 +1353,8 @@ let pp_func pp f =
   | Agg (With_order { with_order_kind = Group_concat; _ }) -> fprintf pp "|'a| -> text"
   | Agg (With_order { with_order_kind = Json_arrayagg; _ }) -> fprintf pp "|'a| -> json"
   | Ret ret -> fprintf pp "_ -> %s" (Type.show ret)
-  | Arith ret -> fprintf pp "'a -> 'a -> %s" (Type.show ret)
+  | Arith None -> fprintf pp "'a -> 'a -> 'a"
+  | Arith (Some ret) -> fprintf pp "'a -> 'a -> %s" (Type.show ret)
   | Membership -> fprintf pp "'a -> { 'a }+ -> %s" (Type.show_kind Bool)
   | Range -> fprintf pp "'a -> 'a -> 'a -> %s" (Type.show_kind Bool)
   | Like -> fprintf pp "%s -> %s -> %s" (Type.show_kind Text) (Type.show_kind Text) (Type.show_kind Bool)

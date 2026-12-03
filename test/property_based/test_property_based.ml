@@ -159,7 +159,7 @@ module Narrowing_model = struct
   let list_param = make_located ~value:(Some "p") ~pos:(0, 0)
 
   let in_param kind x =
-    let arg = Inparam (make_param ~id:list_param ~typ:(Source_type.depends Any), Meta.empty ()) in
+    let arg = Inparam (list_param, Meta.empty ()) in
     InChoice (list_param, kind, call Membership [ x; arg ])
 
   let in_tuple_list kind exprs =
@@ -188,7 +188,7 @@ module Narrowing_model = struct
     if depth <= 0 then gen_column
     else frequency [
       5, gen_column;
-      2, map2 (fun a b -> call (Arith (Source_type.depends Any)) [ a; b ])
+      2, map2 (fun a b -> call (Arith None) [ a; b ])
            (gen_scalar (depth - 1)) (gen_scalar (depth - 1));
       2, map2 (fun a b -> call (Null_handling (Coalesce (Type.Var 0, Type.Var 0))) [ a; b ])
            (gen_scalar (depth - 1)) (gen_scalar (depth - 1));
@@ -506,7 +506,7 @@ module Narrowing_model = struct
     if depth <= 0 then gen_column
     else frequency [
       3, gen_column;
-      2, map2 (fun a b -> call (Arith (Source_type.depends Any)) [ a; b ])
+      2, map2 (fun a b -> call (Arith None) [ a; b ])
            (gen_strict_scalar (depth - 1)) (gen_strict_scalar (depth - 1));
     ]
 
@@ -662,6 +662,68 @@ module Template_model = struct
           (String.concat "\n" expected) (String.concat "\n" got)
 end
 
+module Nested_params_model = struct
+  type expr =
+    | Param
+    | Add of expr * expr
+    | Coalesce of expr * expr
+    | If_null of expr * expr
+    | Case of expr * expr
+
+  let render expr =
+    let rec go next = function
+      | Param -> sprintf "@p%d" next, next + 1
+      | Add (a, b) -> binary next (sprintf "(%s + %s)") a b
+      | Coalesce (a, b) -> binary next (sprintf "COALESCE(%s, %s)") a b
+      | If_null (a, b) -> binary next (sprintf "IFNULL(%s, %s)") a b
+      | Case (a, b) -> binary next (sprintf "CASE WHEN i > 0 THEN %s ELSE %s END") a b
+    and binary next combine a b =
+      let (a, next) = go next a in
+      let (b, next) = go next b in
+      combine a b, next
+    in
+    fst (go 0 expr)
+
+  let columns = [ "i", Type.Int; "f", Type.Float; "s", Type.Text ]
+
+  let context = Test_helpers.context "CREATE TABLE t (i INT NOT NULL, f FLOAT NOT NULL, s TEXT NOT NULL)"
+
+  let sql ((column, _), expr) = sprintf "SELECT i FROM t WHERE %s = %s" column (render expr)
+
+  let any_comparison =
+    let open QCheck2.Gen in
+    let any_expr =
+      sized_size (int_range 0 4)
+        (fix (fun self depth ->
+          if depth <= 0 then return Param
+          else
+            let sub = self (depth - 1) in
+            oneof [
+              return Param;
+              map2 (fun a b -> Add (a, b)) sub sub;
+              map2 (fun a b -> Coalesce (a, b)) sub sub;
+              map2 (fun a b -> If_null (a, b)) sub sub;
+              map2 (fun a b -> Case (a, b)) sub sub;
+            ]))
+    in
+    pair (oneof_list columns) any_expr
+
+  let params_take_the_column_kind (((_, kind), _) as comparison) =
+    match Test_helpers.analyze ~context (sql comparison) with
+    | Error (first, rest) ->
+      QCheck2.Test.fail_reportf "analysis failed: %s" (Test_helpers.messages (first :: rest))
+    | Ok (_, { typed = { vars; _ }; _ }) ->
+      List.for_all (function
+        | Single (p, _) -> Type.equal_kind p.typ.t kind
+        | v -> QCheck2.Test.fail_reportf "unexpected var %s" (show_var v)) vars
+end
+
+let test_nested_params_laws = [
+  qcheck (QCheck2.Test.make ~count:1000 ~print:Nested_params_model.sql
+    ~name:"a parameter at any depth under +, COALESCE, IFNULL and CASE takes the type of the compared column"
+    Nested_params_model.any_comparison Nested_params_model.params_take_the_column_kind);
+]
+
 let test_template_laws = [
   qcheck (QCheck2.Test.make ~count:1000 ~print:Template_model.show
     ~name:"every way to resolve a template yields the source with each fragment replaced by the chosen arm"
@@ -683,6 +745,7 @@ let () =
     "test_meta_laws" >::: test_meta_laws;
     "test_narrowing_laws" >::: test_narrowing_laws;
     "test_template_laws" >::: test_template_laws;
+    "test_nested_params_laws" >::: test_nested_params_laws;
   ] in
   let results = run_test_tt suite in
   exit @@ if List.exists (function RFailure _ | RError _ -> true | _ -> false) results then 1 else 0

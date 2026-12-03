@@ -46,7 +46,7 @@ module Extensions = struct
     let own =
       match e with
       | Param (p, _) -> report p.id.pos "query parameter (@name / ?)"
-      | Inparam (p, _) -> report p.id.pos "IN-list parameter"
+      | Inparam (id, _) -> report id.pos "IN-list parameter"
       | Choices (id, _) -> report id.pos "@choice { ... }"
       | InChoice (id, _, _) -> report id.pos "IN @choice"
       | InTupleList { pos; _ } -> report pos "tuple IN @list"

@@ -85,13 +85,14 @@ let merge_stmt_annotations a b = {
   select_scopes = a.select_scopes @ b.select_scopes;
 }
 
+type param_shape = Scalar | In_list [@@deriving show]
+
 (* expr with all name references resolved to values or "functions" *)
 type res_expr =
   | ResValue of Type.t (** literal value *)
-  | ResParam of Type.t param * Meta.t
+  | ResParam of { param : Type.t param; shape : param_shape; meta : Meta.t }
   | ResSelect of Type.t * vars * stmt_annotations
   | ResInTupleList of { param_id: param_id; res_in_tuple_list: res_in_tuple_list; kind: in_or_not_in; pos: Pos.t; }
-  | ResInparam of Type.t param * Meta.t
   | ResChoices of param_id * res_expr choices
   | ResInChoice of param_id * in_or_not_in * res_expr
   | ResFun of res_fun (** function kind (return type and flavor), arguments *)
@@ -249,7 +250,7 @@ let update_schema_with_aliases all_schema final_schema =
   applied @ final_schema
 
 let rec bool_choice_id = function
-  | Inparam (p, _)
+  | Inparam (id, _) -> Some id
   | Param (p, _) -> Some p.id
   | Choices (p, _)
   | InTupleList { value = { param_id = p; _ }; _ }
@@ -640,6 +641,10 @@ let propagate_meta ~meta_of =
 
 let push_meta ~meta_of ctx e = snd (propagate_meta ~meta_of e) ctx
 
+let res_param ~shape id annotation meta =
+  let typ = Option.map_default Source_type.to_infer_type (Type.depends Any) annotation in
+  ResParam { param = make_param ~id ~typ; shape; meta }
+
 (** resolve each name reference (Column, Inserted, etc) into ResValue or ResFun of corresponding type *)
 let rec resolve_columns env expr =
   if !Config.debug then
@@ -703,17 +708,17 @@ let rec resolve_columns env expr =
         fail "BoolChoices expected a parameter, but isn't presented. Use regular Choices for this kind of logic"
       in
       ResOptionActions { res_choice = each choice; choice_id; pos; kind }
-    | Param (x, m) -> ResParam (make_param ~id:x.id ~typ:(Source_type.to_infer_type x.typ), m)
+    | Param (x, meta) -> res_param ~shape:Scalar x.id x.typ meta
     | InTupleList ({ value = { exprs; param_id; kind_in_tuple_list; }; pos } ) ->
       let res_exprs = List.map (fun expr ->
         let res_expr = each expr in
         match res_expr with
         | ResCase _
         | ResValue _
-        | ResParam _
+        | ResParam { shape = Scalar; _ }
         | ResSelect _
         | ResFun _ -> res_expr
-        | ResInparam _
+        | ResParam { shape = In_list; _ }
         | ResChoices _
         | ResInTupleList _
         | ResOptionActions _
@@ -725,7 +730,7 @@ let rec resolve_columns env expr =
         | _ -> re, Meta.empty ()
       ) exprs res_exprs in
       ResInTupleList {param_id; res_in_tuple_list = Res res_exprs; kind = kind_in_tuple_list; pos }
-    | Inparam (x, m) -> ResInparam (make_param ~id:x.id ~typ:(Source_type.to_infer_type x.typ), m)
+    | Inparam (id, meta) -> res_param ~shape:In_list id None meta
     | InChoice (n, k, x) -> ResInChoice (n, k, each x)
     | Choices (n, l) -> ResChoices (n, List.map (fun c -> { c with body = Option.map each c.body }) l)
     | Fun { kind; parameters; over; fn_pos; _ } ->
@@ -785,17 +790,42 @@ let rec resolve_columns env expr =
 and assign_types env expr =
   let { set_tyvar_strict; _ } = env in
   let option_split = function None -> None, None | Some (x,y) -> Some x, Some y in
-  let assign_params inferred x =
-    match x with
-    | ResParam ({ id; typ; }, m) when Type.is_any typ -> ResParam (make_param ~id ~typ:inferred, m)
-    | ResInparam ({ id; typ; }, m) when Type.is_any typ -> ResInparam (make_param ~id ~typ:inferred, m)
-    | x -> x
+  let instantiate expected current = if Type.is_any current then expected else current in
+  let rec check expected e =
+    match e with
+    | ResParam ({ param; _ } as p) -> ResParam { p with param = { param with typ = instantiate expected param.typ } }
+    | ResValue _ | ResSelect _ | ResInTupleList _ -> e
+    | ResInChoice (n, k, e) -> ResInChoice (n, k, check expected e)
+    | ResChoices _ when env.is_order_by -> e
+    | ResChoices (n, l) -> ResChoices (n, List.map (fun c -> { c with body = Option.map (check expected) c.body }) l)
+    | ResOptionActions choice -> ResOptionActions { choice with res_choice = check expected choice.res_choice }
+    | ResCase { value = { result_type = Some result; _ }; _ }
+    | ResFun { ret = Some result; _ } when not (Type.is_any result) -> e
+    | ResCase { value = { result_type = Some result; _ }; _ }
+    | ResFun { kind = Arith None; ret = Some result; _ } when Type.equal expected result -> e
+    | ResCase ({ value = { result_type; branches; else_; _ } as case; _ } as located) ->
+      ResCase { located with value = { case with
+        branches = List.map (fun b -> { b with then_ = check expected b.then_ }) branches;
+        else_ = Option.map (check expected) else_;
+        result_type = Option.map (instantiate expected) result_type } }
+    | ResFun ({ kind; parameters; ret; _ } as fn) ->
+      let parameters =
+        match kind, Sql.signature kind (List.length parameters) with
+        | Arith None, _ -> List.map (check expected) parameters
+        | _, Some (Var result, args) ->
+          List.map2 (fun arg parameter ->
+            match arg with
+            | Type.Var i when Int.equal i result -> check expected parameter
+            | Var _ | Typ _ -> parameter
+          ) args parameters
+        | _, (Some (Typ _, _) | None) -> parameters
+      in
+      ResFun { fn with parameters; ret = Option.map (instantiate expected) ret }
   in
   let rec typeof_ (e:res_expr) = (* FIXME simplify *)
     match e with
     | ResValue t -> e, `Ok t
-    | ResParam (p, _) -> e, `Ok p.typ
-    | ResInparam (p, _) -> e, `Ok p.typ
+    | ResParam { param; _ } -> e, `Ok param.typ
     | ResSelect (t, _, _) -> e, `Ok t
     | ResOptionActions choice ->
       let (res_choice, t) = typeof choice.res_choice in
@@ -803,6 +833,11 @@ and assign_types env expr =
         match Type.common_subtype [Type.depends Bool; get_or_failwith t] with
         | None -> `Error "no common subtype for ResOptionActions"
         | Some t -> `Ok t
+      in
+      let res_choice =
+        match choice.kind, t with
+        | BoolChoices, `Ok t -> check t res_choice
+        | BoolChoices, `Error _ | SetDefault, _ -> res_choice
       in
       ResOptionActions { choice with res_choice }, t
     | ResInTupleList { param_id; res_in_tuple_list; kind; pos } ->
@@ -825,7 +860,7 @@ and assign_types env expr =
         | Some t -> `Ok t
       in
       (* We can order by different columns with the different types *)
-      let assign_any e = if env.is_order_by then e else assign_params (get_or_failwith t) e in
+      let assign_any e = if env.is_order_by then e else check (get_or_failwith t) e in
       ResChoices (n, List.map2 (fun c e -> { c with body = Option.map assign_any e }) l e), t
     | ResCase {
         value = { case; branches; else_; result_type = _ };
@@ -855,10 +890,10 @@ and assign_types env expr =
         | None -> fail "no common supertype for all case then branches"
         | Some t -> t
       in
-      let thens_e = List.map (assign_params thens_t) thens_e in
-      let whens_e = List.map (assign_params whens_t) whens_e in
-      let else_ = Option.map (assign_params thens_t) else_ in
-      let case = Option.map (assign_params whens_t) case_e in
+      let thens_e = List.map (check thens_t) thens_e in
+      let whens_e = List.map (check whens_t) whens_e in
+      let else_ = Option.map (check thens_t) else_ in
+      let case = Option.map (check whens_t) case_e in
       let branches = List.map2 (fun when_ then_ -> { when_; then_ }) whens_e thens_e in
       ResCase {
         value = { case; branches; else_; result_type = Some thens_t };
@@ -964,16 +999,16 @@ and assign_types env expr =
         | F (ret, args), _ ->
           let args, ret = convert (ret, args) in
           undepend ret (common_nullability args), args
-        | Arith t, _ -> infer_fn (Ret t) types
+        | Arith None, _ ->
+          begin match common_supertype types with
+          | Some t -> t, List.map (const t) types
+          | None -> { t = Any; nullability = common_nullability types }, types
+          end
+        | Arith (Some t), _ -> infer_fn (Ret t) types
         | (Membership | Range | Like | Like_escape) as func, _ ->
           begin match Sql.signature func (List.length types) with
           | Some (ret, args) -> infer_fn (F (ret, args)) types
           | None -> fail "wrong number of arguments : %s" (show_func ())
-          end
-        | Ret t, _ when Type.is_any t -> (* lame *)
-          begin match common_supertype types with
-          | Some t -> t, List.map (const t) types
-          | None -> { t = Any; nullability = common_nullability types }, types
           end
         | Ret ret, _ ->
           let nullability = common_nullability @@ ret :: types in (* remove this when subqueries are taken out separately *)
@@ -987,7 +1022,7 @@ and assign_types env expr =
           | Comp_equal | Comp_num_cmp | Comp_text_cmp | Comp_num_eq when set_tyvar_strict ->
             ret, List.map2 (fun param_expr inferred_type ->
               match param_expr with
-              | ResParam _ -> make_strict inferred_type
+              | ResParam { shape = Scalar; _ } -> make_strict inferred_type
               | _ -> inferred_type
             ) parameters args
           | Comp_equal | Comp_num_cmp | Comp_text_cmp | Comp_num_eq ->
@@ -1016,7 +1051,7 @@ and assign_types env expr =
         | Col_assign _, _ -> fail "SET operation requires two arguments"
         in
         let (ret,inferred_params) = infer_fn kind types in
-        ResFun { kind; parameters = (List.map2 assign_params inferred_params params); over; fn_pos; ret = Some ret }, `Ok ret
+        ResFun { kind; parameters = (List.map2 check inferred_params params); over; fn_pos; ret = Some ret }, `Ok ret
   and typeof expr =
     let r = typeof_ expr in
     if !Config.debug then eprintfn "%s is typeof %s" (Type.show @@ get_or_failwith @@ snd r) (show_res_expr @@ fst r);
@@ -1247,13 +1282,13 @@ and get_params_of_res_expr env e =
       let st = Stdlib.Option.fold ~none:st ~some:(loop st) case in
       let st = List.fold_left (fun st { when_; then_ } -> loop (loop st when_) then_) st branches in
       Stdlib.Option.fold ~none:st ~some:(loop st) else_
-    | ResParam (p, m) -> Single (p, m) :: acc, annotations
+    | ResParam { param; shape; meta } ->
+      (match shape with Scalar -> Single (param, meta) | In_list -> SingleIn (param, meta)) :: acc, annotations
     | ResOptionActions { choice_id; res_choice; pos; kind } ->
       let (vars, annotations) = vars_of annotations res_choice in
       OptionActionChoice (choice_id, vars, pos, kind) :: acc, annotations
     | ResInTupleList { param_id; res_in_tuple_list = ResTyped types; kind; pos } ->
       TupleList (param_id, Where_in { value = (types, kind); pos }) :: acc, annotations
-    | ResInparam (p, m) -> SingleIn (p, m) :: acc, annotations
     | ResFun { parameters; kind; fn_pos; ret; over = _ } ->
       let (p1, annotations) =
         match kind with
@@ -1309,8 +1344,8 @@ and params_of_order order final_schema env =
 
 and ensure_res_expr = function
   | Value x -> ResValue x.collated
-  | Param (x, m) -> ResParam (make_param ~id:x.id ~typ:(Source_type.to_infer_type x.typ), m)
-  | Inparam (x, m) -> ResInparam (make_param ~id:x.id ~typ:(Source_type.to_infer_type x.typ), m)
+  | Param (x, meta) -> res_param ~shape:Scalar x.id x.typ meta
+  | Inparam (id, meta) -> res_param ~shape:In_list id None meta
   | Case { value = { case; branches; else_ }; pos } ->
     let res_case = Option.map ensure_res_expr case in
     let res_branches = List.map (fun { Sql.when_; then_ } ->
@@ -2207,7 +2242,40 @@ let unify_params l =
     | SingleIn (p, m) -> SingleIn (final p, m)
     | v -> map_sub_vars (List.map rewrite) v
   in
+  let module Kind = struct
+    type t =
+      | Scalar [@as "a scalar"]
+      | In_list [@as "an IN-list"]
+      | Tuple_list [@as "a tuple list"]
+      | Choice [@as "a choice"]
+      | Optional [@as "an optional condition"]
+      | Dynamic_select [@as "a dynamic select"]
+    [@@deriving eq, to_string]
+  end in
+  let rec check_kinds vars =
+    let kinds = Hashtbl.create 10 in
+    let note kind (id : param_id) =
+      id.value |> Option.may (fun name ->
+        let known = Hashtbl.find_default kinds name kind in
+        if not (Kind.equal known kind) then
+          failed ~at:id.pos "parameter %s is used as both %s and %s" name (Kind.to_string known) (Kind.to_string kind);
+        Hashtbl.replace kinds name kind)
+    in
+    let rec visit = function
+      | Single (p, _) -> note Kind.Scalar p.id
+      | SingleIn (p, _) -> note Kind.In_list p.id
+      | ChoiceIn { param; vars; _ } -> note Kind.In_list param; List.iter visit vars
+      | TupleList (id, _) -> note Kind.Tuple_list id
+      | SharedVarsGroup (vars, _) -> List.iter visit vars
+      | OptionActionChoice (id, vars, _, _) -> note Kind.Optional id; check_kinds vars
+      | Choice (id, ctors) -> note Kind.Choice id; List.iter (fun ctor -> check_kinds (ctor_vars ctor)) ctors
+      | DynamicSelect (id, ctors) -> note Kind.Dynamic_select id; List.iter (fun ctor -> check_kinds (ctor_vars ctor)) ctors
+      | DynamicSelectJoin _ -> ()
+    in
+    List.iter visit vars
+  in
   List.iter collect l;
+  check_kinds l;
   List.map rewrite l
 
 let is_alpha = function

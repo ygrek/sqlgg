@@ -277,7 +277,7 @@ Test DynamicSelect with applicative combinators generates proper SQL:
   [SQL] SELECT (SELECT
   CASE
   WHEN p2.id = 2 THEN
-  CASE WHEN 1 = 1 THEN 'then_v' ELSE 'else_v' END
+  CASE WHEN 1 = 1 THEN 123 ELSE 456 END
   ELSE 0
   END
   FROM products p2
@@ -295,7 +295,7 @@ Test DynamicSelect with applicative combinators generates proper SQL:
   [SQL] SELECT id, (SELECT
   CASE
   WHEN p2.id = 2 THEN
-  CASE WHEN 1 = 1 THEN 'then_v' ELSE 'else_v' END
+  CASE WHEN 1 = 1 THEN 123 ELSE 456 END
   ELSE 0
   END
   FROM products p2
@@ -428,6 +428,14 @@ Test DynamicSelect with applicative combinators generates proper SQL:
   
   ==================================================
   All tests executed successfully!
+
+The nested CASE in monster_nested takes its type from the outer CASE (ELSE 0),
+so @then_v and @else_v are Int and string arguments are rejected:
+
+  $ ocamlfind ocamlc -package sqlgg.traits -I . -c monster_string_args_bad.ml 2>monster_errors.log
+  [2]
+  $ grep -q '"then_v"' monster_errors.log && grep -q 'int64' monster_errors.log && echo "rejected: @then_v is Int"
+  rejected: @then_v is Int
 
 Test DynamicSelect edge: single column:
   $ sqlgg -gen caml -no-header -dialect=mysql - <<'EOF' 2>&1
