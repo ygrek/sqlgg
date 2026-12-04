@@ -20,7 +20,7 @@
 
   let call name parameters = fn name (Function.lookup name (List.length parameters)) parameters
 
-  let arith name ret e1 e2 = fn name (Arith (Source_type.depends ret)) [e1; e2]
+  let arith name result e1 e2 = fn name (Arith result) [e1; e2]
 %}
 
 %token <int> INTEGER
@@ -687,10 +687,10 @@ insert_column: ident { $1 }
 %inline insert_columns: { None } | l=sequence(insert_column) { Some l }
 
 operators(E):
-      e1=E numeric_bin_op e2=E %prec PLUS { arith "numeric_bin_op" Any e1 e2 } (* TODO default Int *)
-    | e1=E NUM_DIV_OP e2=E %prec PLUS { arith "num_div" Float e1 e2 }
-    | e1=E TEXT_DIST_OP e2=E { arith "text_dist" Float e1 e2 }
-    | e1=E DIV e2=E %prec PLUS { arith "div" Int e1 e2 }
+      e1=E numeric_bin_op e2=E %prec PLUS { arith "numeric_bin_op" None e1 e2 } (* TODO default Int *)
+    | e1=E NUM_DIV_OP e2=E %prec PLUS { arith "num_div" (Some (Source_type.depends Float)) e1 e2 }
+    | e1=E TEXT_DIST_OP e2=E { arith "text_dist" (Some (Source_type.depends Float)) e1 e2 }
+    | e1=E DIV e2=E %prec PLUS { arith "div" (Some (Source_type.depends Int)) e1 e2 }
     | e1=E op=comparison_op q=anyall? e2=E %prec EQUAL
       { let kind = Stdlib.Option.fold
           ~none:(Comparison op)
@@ -731,7 +731,7 @@ expr_:
     | e1=expr IN table=table_name { Tables.check table; e1 }
     | e1=expr k=in_or_not_in p=param
       {
-        let arg = Inparam (make_param ~id:p ~typ:(Source_type.depends Any), Meta.empty()) in
+        let arg = Inparam (p, Meta.empty()) in
         let e = fn "in_param" Membership [e1; arg] in
         InChoice (make_located ~value:p.value ~pos:($startofs, $endofs), k, e )
       }
@@ -745,14 +745,14 @@ expr_:
     | e=expr mnot(BETWEEN) a=b_expr AND b=expr { fn "between" Range [e;a;b] }
 
 c_expr_:
-      MOD LPAREN e1=expr COMMA e2=expr RPAREN { arith "mod" Any e1 e2 } (* mysql special *)
+      MOD LPAREN e1=expr COMMA e2=expr RPAREN { arith "mod" None e1 e2 } (* mysql special *)
     | LPAREN e=expr RPAREN { e }
     | a=attr_name c=collate? { column ?collation:c a }
     | VALUES LPAREN n=ident RPAREN { Of_values n }
     | v=literal_value | v=datetime_value { v }
     | INTERVAL_UNIT { Value (make_collated ~collated:(strict Datetime) ()) }
     | LPAREN select=select_stmt RPAREN { SelectExpr (select, `AsValue) }
-    | p=param t=preceded(DOUBLECOLON, manual_type)? { Param (make_param ~id:{ p with pos=($startofs, $endofs) } ~typ:(Stdlib.Option.value ~default:(Source_type.depends Any) t), Meta.empty())  }
+    | p=param t=preceded(DOUBLECOLON, manual_type)? { Param (make_param ~id:{ p with pos=($startofs, $endofs) } ~typ:t, Meta.empty())  }
     | LCURLY e=expr RCURLY QSTN { OptionActions ({ choice=e; pos=(($startofs, $endofs), ($startofs + 1, $endofs - 2)); kind = BoolChoices}) }
     | p=param parser_state_ident LCURLY l=choices c2=RCURLY { let { value; pos=(p1,_p2) } = p in Choices ({ value; pos = (p1,c2+1)},l) }
     | SUBSTRING LPAREN s=expr FROM p=expr FOR n=expr RPAREN
