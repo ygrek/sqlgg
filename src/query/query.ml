@@ -21,13 +21,15 @@ type t = {
   kind : kind;
   props : Props.t list;
   src : src option;
+  source_parameters : Source_parameter.t list; [@default []] [@drop_default_if_json_equal]
 }
 [@@deriving json, jsonschema]
 
-let of_result props ({ typed = { sql; schema; vars; kind }; _ } : Syntax.result) =
-  { sql; schema; vars; kind; props; src = None }
+let of_result props ({ typed = { sql; schema; vars; kind }; source_parameters; _ } : Syntax.result) =
+  { sql; schema; vars; kind; props; src = None; source_parameters }
 
-let verbatim ~props sql = { sql; schema = []; vars = []; kind = Other; props; src = None }
+let verbatim ~props sql =
+  { sql; schema = []; vars = []; kind = Other; props; src = None; source_parameters = [] }
 
 let name props kind index =
   let sanitize_chars =

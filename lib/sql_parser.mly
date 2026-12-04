@@ -357,6 +357,7 @@ join_cond: ON e=expr { On e }
          | %prec LOWEST { Default }
 
 source1: table_name { `Table $1 }
+       | id=PARAM { `SourceParameter id }
        | LPAREN s=select_stmt RPAREN { `Select s }
        | LPAREN s=table_list RPAREN { `Nested s }
        | LPAREN s=values_stmt RPAREN { `ValueRows s }

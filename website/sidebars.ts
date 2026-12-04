@@ -19,6 +19,7 @@ const sidebars: SidebarsConfig = {
         'sql/expressions',
         'sql/cte',
         'sql/dynamic-select',
+        'sql/source-parameters',
         'sql/nullability',
         'sql/aggregation-nullability',
         'sql/metadata',

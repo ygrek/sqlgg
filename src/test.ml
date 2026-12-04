@@ -2916,6 +2916,285 @@ let test_fn_group_by_arg = [
   ];
 ]
 
+let test_source_parameter_parser = [
+  "FROM named parameter" >:: fun () ->
+    match (Parser.parse_stmt "SELECT COUNT(1) FROM @source AS source").stmt with
+    | Select {
+        select_complete = {
+          select = ({ from = Some (((`SourceParameter id, Some alias), [])); _ }, []);
+          _;
+        };
+        _;
+      } ->
+      assert_equal ~cmp:(Stdlib.Option.equal String.equal) (Some "source") id.value;
+      assert_equal ~cmp:String.equal "source" alias.table_name.value.tn
+    | stmt -> assert_failure (Sql.show_stmt stmt)
+]
+
+let with_schema ddl f () =
+  Analysis.with_context (fun () ->
+    List.iter (fun sql -> ignore (Syntax.parse sql)) ddl;
+    f ())
+
+let reuse name sql =
+  match (Parser.parse_stmt sql).stmt with
+  | Select select -> Shared_queries.add ~name ~sql ~select ~props:[ Props.Name name; Props.Include Props.Reuse ]
+  | stmt -> assert_failure (Sql.show_stmt stmt)
+
+let assert_names ?msg expected actual =
+  assert_equal ?msg ~cmp:(Stdlib.List.equal String.equal) ~printer:(String.concat ", ") expected actual
+
+let test_source_parameter_candidates =
+  let sources () =
+    match (Syntax.parse "SELECT COUNT(1) FROM @src AS s").source_parameters with
+    | [source_parameter] ->
+      List.map (fun (i : Source_parameter.instance) -> Source_parameter.source_name i.candidate) (Source_parameter.instances source_parameter)
+    | _ -> assert_failure "expected one source parameter"
+  in [
+  "tables then reusable queries, in declaration order" >:: with_schema
+    [ "CREATE TABLE zeta (id INT)"; "CREATE TABLE alpha (id INT)" ] (fun () ->
+      reuse "second" "SELECT id FROM zeta";
+      reuse "first" "SELECT id FROM alpha";
+      assert_names
+        [ "zeta"; "alpha"; "&second"; "&first" ] (sources ()));
+  "a redeclared reusable query keeps its latest position" >:: with_schema
+    [ "CREATE TABLE t (id INT)" ] (fun () ->
+      reuse "a" "SELECT id FROM t";
+      reuse "b" "SELECT id FROM t";
+      reuse "a" "SELECT id, id AS id2 FROM t";
+      assert_names [ "t"; "&b"; "&a" ] (sources ());
+      assert_equal ~cmp:String.equal "SELECT id, id AS id2 FROM t" (Shared_queries.get "a").sql);
+  "OCaml name collisions do not affect SQL analysis" >:: with_schema
+    [ "CREATE TABLE `a-b` (id INT)"; "CREATE TABLE a_b (id INT)" ] (fun () ->
+      assert_names [ "a-b"; "a_b" ] (sources ()));
+]
+
+let test_source_parameter_resolution =
+  let varying_ids = [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id TEXT NOT NULL)" ] in
+  let name_only_on_a = [ "CREATE TABLE a (id INT NOT NULL, name TEXT)"; "CREATE TABLE b (id INT NOT NULL)" ] in
+  let source_parameter_of_result (r : Syntax.result) =
+    match r.source_parameters with
+    | [ source_parameter ] -> source_parameter
+    | source_parameters -> assert_failure (sprintf "expected one source parameter, got %d" (List.length source_parameters))
+  in
+  let only_source_parameter sql = source_parameter_of_result (Syntax.parse sql) in
+  let both_source_parameters sql =
+    match (Syntax.parse sql).source_parameters with
+    | [ l; r ] -> l, r
+    | source_parameters -> assert_failure (sprintf "expected two source parameters, got %d" (List.length source_parameters))
+  in
+  let accepted source_parameter =
+    List.map (fun (i : Source_parameter.instance) -> Source_parameter.source_name i.candidate) (Source_parameter.instances source_parameter)
+  in
+  let rejections (source_parameter : Source_parameter.t) =
+    List.map (fun (r : Source_parameter.rejection) -> Source_parameter.source_name r.rejected ^ ": " ^ r.reason) source_parameter.rejections
+  in
+  let assert_indices ?msg expected source_parameter =
+    assert_equal ?msg ~cmp:(Stdlib.List.equal Source_parameter.equal_index) expected (Source_parameter.indices source_parameter)
+  in
+  let assert_coupled columns sql =
+    let l, r = both_source_parameters sql in
+    let indices = Source_parameter.indices l in
+    assert_names ~msg:sql columns (List.map (function
+      | Source_parameter.Coupling field -> field.column
+      | Column _ | Parameter _ -> assert_failure (sql ^ ": expected a coupling index")) indices);
+    assert_indices ~msg:sql indices r
+  in
+  let assert_int_list (r : Syntax.result) =
+    let kinds = List.filter_map (function
+      | SingleIn (p, _) -> Some p.typ.t
+      | Single _ | ChoiceIn _ | Choice _ | DynamicSelect _ | DynamicSelectJoin _ | TupleList _
+      | OptionActionChoice _ | SharedVarsGroup _ | SourceParameter _ -> None) (all_vars r.typed.vars)
+    in
+    assert_equal ~cmp:(Stdlib.List.equal Type.equal_kind)
+      ~printer:(fun ts -> String.concat ", " (List.map Type.show_kind ts)) [ Type.Int ] kinds
+  in [
+  "COUNT(1) accepts every table and depends on nothing" >:: with_schema
+    [ "CREATE TABLE a (id INT)"; "CREATE TABLE b (x TEXT)" ] (fun () ->
+      let source_parameter = only_source_parameter "SELECT COUNT(1) AS n FROM @s AS s" in
+      assert_names [ "a"; "b" ] (accepted source_parameter);
+      assert_indices [] source_parameter);
+  "a selected column filters by name and becomes an index when its type varies" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT)"; "CREATE TABLE c (x INT)" ] (fun () ->
+      let source_parameter = only_source_parameter "SELECT s.id FROM @s AS s" in
+      assert_names [ "a"; "b" ] (accepted source_parameter);
+      assert_indices [ Source_parameter.Column 0 ] source_parameter;
+      assert_names [ "c: missing attribute : id" ] (rejections source_parameter));
+  "a column of the same type everywhere is not an index" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, y TEXT)" ] (fun () ->
+      let source_parameter = only_source_parameter "SELECT s.id FROM @s AS s" in
+      assert_indices [] source_parameter);
+  "a parameter compared with a varying column is an index" >:: with_schema varying_ids (fun () ->
+      let source_parameter = only_source_parameter "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id = @id" in
+      assert_indices [ Source_parameter.Parameter "id" ] source_parameter);
+  "repeated parameters keep one index at their last occurrence" >:: with_schema varying_ids (fun () ->
+      let source_parameter = only_source_parameter "SELECT s.id FROM @s AS s WHERE s.id=@p AND s.id=@q AND s.id=@p" in
+      assert_indices [ Source_parameter.Column 0; Parameter "q"; Parameter "p" ] source_parameter);
+  "a nested parameter contributes evidence only to its own source parameter" >:: with_schema varying_ids (fun () ->
+      let l, r = both_source_parameters
+        "SELECT l.id FROM @l AS l, @r AS r WHERE @filter { By_id { r.id = @key } | All { TRUE } }" in
+      assert_names [ "a"; "b" ] (accepted l);
+      assert_names [ "a"; "b" ] (accepted r);
+      assert_indices [ Source_parameter.Column 0 ] l;
+      assert_indices [ Source_parameter.Parameter "key" ] r);
+  "two source parameters joined on a column share its SQL kind" >:: with_schema varying_ids (fun () ->
+      assert_coupled [ "id" ] "SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.id = r.id");
+  "transitive comparisons share a kind, but only the projected source parameter supplies the result" >:: with_schema varying_ids (fun () ->
+      let r = Syntax.parse "SELECT x.id FROM @x AS x, @y AS y, @z AS z WHERE x.id=y.id AND y.id=z.id" in
+      let kind = Source_parameter.Coupling { source_parameter = "x"; column = "id" } in
+      assert_names [ "x"; "y"; "z" ] (List.map (fun (s : Source_parameter.t) -> s.name) r.source_parameters);
+      List.iter2 assert_indices [ [Source_parameter.Column 0; kind]; [kind]; [kind] ] r.source_parameters);
+  "what a column is compared with whatever is chosen is not shared between source parameters" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, created DATETIME NOT NULL)" ] (fun () ->
+      assert_coupled [ "id" ]
+        "SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.id = r.id WHERE l.created > '2020-01-01'");
+  "two source parameters compared in the left part of a tuple list share the SQL kind as well" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, x INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x TEXT NOT NULL)" ] (fun () ->
+      assert_coupled [ "id"; "x" ]
+        "SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.id = r.id \
+         WHERE (CASE WHEN l.x = r.x THEN 1 ELSE 0 END, 2) IN @pairs");
+  "the values of a list typed the same by every relation keep that type" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x TEXT)" ] (fun () ->
+      let r = Syntax.parse "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id IN @ids" in
+      assert_indices [] (source_parameter_of_result r);
+      assert_int_list r);
+  "the values of a list over a column of another source parameter get the type its relations agree on" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, x INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x INT NOT NULL)" ] (fun () ->
+      assert_int_list (Syntax.parse "SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.x = r.x WHERE r.id IN @ids"));
+  "analysis retains varying types for list elements and anonymous parameters" >:: with_schema varying_ids (fun () ->
+      let check predicate token occurrence =
+        let sql = "SELECT COUNT(1) FROM @s AS s WHERE " ^ predicate in
+        let pos = String.length sql - String.length token, String.length sql in
+        let variations = List.map (fun (instance : Source_parameter.instance) ->
+          List.map (fun (v : Source_parameter.parameter_variation) -> v.occurrence, v.domain.t)
+            instance.parameter_variations) (Source_parameter.instances (only_source_parameter sql)) in
+        assert_equal ~msg:sql [[occurrence pos, Sql.Type.Int]; [occurrence pos, Sql.Type.Text]] variations
+      in
+      check "s.id IN @ids" "@ids" (fun pos -> Source_parameter.List_element (pos, 0));
+      check "s.id = ?" "?" (fun pos -> Source_parameter.Anonymous pos));
+  "dynamic projection uses resolved source parameter types and reusable relations keep fixed columns" >:: with_schema varying_ids (fun () ->
+      reuse "missing" "SELECT id FROM absent";
+      reuse "picked" "SELECT * FROM (SELECT id FROM a) AS inner_query";
+      let dynamic_select = !Syntax.Config.dynamic_select in
+      Syntax.Config.dynamic_select := true;
+      Fun.protect ~finally:(fun () -> Syntax.Config.dynamic_select := dynamic_select) (fun () ->
+        let result = Syntax.parse "SELECT s.id FROM @s AS s" in
+        assert_names [ "a"; "b"; "&picked" ] (accepted (source_parameter_of_result result));
+        match result.typed.schema with
+        | [Dynamic (_, [{field_attr = {domain = {t = Int; _}; _}; _}])] -> ()
+        | _ -> assert_failure "expected the concrete type of the first candidate"));
+  "a statement is typed once, whatever the number of source parameters" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, x INT NOT NULL, y INT NOT NULL)" ] (fun () ->
+      let single = "SELECT a.id FROM @a AS a WHERE (a.x, a.y) IN @pairs" in
+      assert_names [ "a" ] (accepted (only_source_parameter single));
+      let (a, b) =
+        both_source_parameters (sprintf "SELECT COUNT(1) AS n FROM (%s) t WHERE EXISTS (SELECT 1 FROM @b AS b WHERE b.id = t.id)" single)
+      in
+      assert_names [ "a" ] (accepted a);
+      assert_names [ "a" ] (accepted b));
+  "a column of a source parameter returned by a subquery is still a column of the source parameter" >:: with_schema varying_ids (fun () ->
+      List.iter (assert_coupled [ "id" ])
+        [ "SELECT COUNT(1) AS n FROM @l AS l WHERE l.id IN (SELECT r.id FROM @r AS r)";
+          "SELECT COUNT(1) AS n FROM (SELECT l.id FROM @l AS l) t JOIN @r AS r ON r.id = t.id";
+          "WITH c AS (SELECT l.id FROM @l AS l) SELECT COUNT(1) AS n FROM c JOIN @r AS r ON r.id = c.id" ]);
+  "a value made of a column and something else is of the column type, or the relation is not offered" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id TEXT NOT NULL)"; "CREATE TABLE c (id DECIMAL(10,2) NOT NULL)" ]
+    (fun () ->
+      let source_parameter = only_source_parameter "SELECT s.id + 1 AS x FROM @s AS s" in
+      assert_names [ "a"; "c" ] (accepted source_parameter);
+      assert_indices [ Source_parameter.Column 0 ] source_parameter;
+      assert_names [ "a"; "c" ]
+        (accepted (only_source_parameter "SELECT s.id FROM @s AS s UNION SELECT 1"));
+      assert_names [ "a"; "b"; "c" ]
+        (accepted (only_source_parameter "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id IS NOT NULL")));
+  "a column referenced without a table is not a column of the relation" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, msg TEXT)"; "CREATE TABLE b (id INT NOT NULL)"; "CREATE TABLE logs (msg TEXT NOT NULL)" ]
+    (fun () ->
+      let source_parameter = only_source_parameter "SELECT s.id, msg FROM logs JOIN @s AS s ON s.id > 0" in
+      assert_names [ "b" ] (accepted source_parameter);
+      assert_names
+        [ "a: duplicate attribute : msg"; "logs: missing attribute : id" ] (rejections source_parameter));
+  "missing required columns are reported in SQL order, before ambiguity checks" >:: with_schema
+    [ "CREATE TABLE a (msg TEXT)"; "CREATE TABLE b (tag TEXT, id INT)"; "CREATE TABLE logs (msg TEXT)" ]
+    (fun () ->
+      let source_parameter = only_source_parameter "SELECT s.tag, s.tag AS again, s.id, msg FROM logs, @s AS s" in
+      assert_names [ "b" ] (accepted source_parameter);
+      assert_names [ "a: missing attribute : tag"; "logs: missing attribute : tag" ] (rejections source_parameter));
+  "the columns of a source parameter on the padded side of an outer join are NULL for every relation" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x TEXT)"; "CREATE TABLE logs (n INT NOT NULL)" ]
+    (fun () ->
+      List.iter (fun sql ->
+        let r = Syntax.parse sql in
+        assert_indices ~msg:sql [] (source_parameter_of_result r);
+        match r.typed.schema with
+        | [ Attr { value = { domain = { t = Int; nullability = Nullable }; _ }; pos = _ } ] -> ()
+        | _ -> assert_failure (sql ^ ": expected a nullable INT"))
+        [ "SELECT s.id FROM logs LEFT JOIN @s AS s ON s.id = logs.n";
+          "SELECT s.id FROM @s AS s RIGHT JOIN logs ON s.id = logs.n";
+          "SELECT s.id FROM @s AS s FULL JOIN logs ON s.id = logs.n";
+          "SELECT s.id FROM logs LEFT JOIN (logs AS g JOIN @s AS s ON s.id = g.n) ON g.n = logs.n" ]);
+  "rejections follow the declaration order of the relations" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE z (x INT)" ] (fun () ->
+      reuse "untyped" "SELECT NULL AS id FROM a";
+      reuse "other" "SELECT x FROM z";
+      let (l, _) = both_source_parameters "SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.id = r.id" in
+      assert_names [ "z"; "&untyped"; "&other" ]
+        (List.map (fun (r : Source_parameter.rejection) -> Source_parameter.source_name r.rejected) l.rejections));
+  "a source parameter inside a CTE is bound like any other" >:: with_schema varying_ids (fun () ->
+      let source_parameter = only_source_parameter "WITH c AS (SELECT s.id FROM @s AS s) SELECT c.id FROM c" in
+      assert_names [ "a"; "b" ] (accepted source_parameter);
+      assert_indices [ Source_parameter.Column 0 ] source_parameter);
+  "a source parameter of a reusable query used as a CTE is not supported" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL)" ] (fun () ->
+      reuse "with_source_parameter" "SELECT s.id FROM @s AS s";
+      List.iter (fun sql ->
+        match Syntax.parse sql with
+        | _ -> assert_failure ("expected the source parameter of the reusable query to be rejected: " ^ sql)
+        | exception Prelude.At ((start, stop), Failure _) ->
+          assert_equal ~cmp:String.equal ~printer:identity "&with_source_parameter" (String.sub sql start (stop - start)))
+        [ "WITH c AS &with_source_parameter SELECT c.id FROM c";
+          "WITH c AS &with_source_parameter SELECT c.id FROM c JOIN @s AS s ON s.id = c.id" ]);
+  "a source parameter is found wherever a subquery can be" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, x INT NOT NULL)" ] (fun () ->
+      let sub = "(SELECT MAX(s.id) FROM @s AS s)" in
+      List.iter (fun sql -> assert_names ~msg:sql [ "a" ] (accepted (only_source_parameter sql)))
+        [ sprintf "SELECT %s AS m FROM a" sub;
+          sprintf "SELECT a.id FROM a WHERE a.id = %s" sub;
+          sprintf "SELECT a.id FROM a WHERE a.id IN %s" sub;
+          sprintf "SELECT a.id FROM a JOIN a AS b ON b.id = %s" sub;
+          sprintf "SELECT a.x FROM a GROUP BY a.x HAVING COUNT(1) > %s" sub;
+          sprintf "SELECT a.id FROM a ORDER BY %s" sub;
+          sprintf "SELECT GROUP_CONCAT(a.x ORDER BY %s) AS xs FROM a" sub;
+          sprintf "SELECT CASE WHEN a.id = %s THEN 1 ELSE 0 END AS c FROM a" sub;
+          sprintf "SELECT COALESCE(%s, 0) AS m FROM a" sub;
+          sprintf "SELECT t.m FROM (SELECT %s AS m FROM a) t" sub;
+          sprintf "SELECT a.id FROM a UNION SELECT %s" sub;
+          sprintf "WITH c AS (SELECT %s AS m FROM a) SELECT c.m FROM c" sub ];
+      match Syntax.parse (sprintf "SELECT a.id FROM a WHERE (%s, a.x) IN @pairs" sub) with
+      | _ -> assert_failure "the left part of a tuple list is not substituted, a source parameter there has to be rejected"
+      | exception Prelude.At (_, Failure _) -> ());
+  "a table alias of a subquery hides the source parameter alias" >:: with_schema name_only_on_a (fun () ->
+      let source_parameter = only_source_parameter "SELECT s.id FROM @s AS s WHERE EXISTS (SELECT 1 FROM a AS s WHERE s.name = 'x')" in
+      assert_names [ "a"; "b" ] (accepted source_parameter));
+  "a column used only in a subquery still filters the relations" >:: with_schema name_only_on_a (fun () ->
+      List.iter (fun sql ->
+        let source_parameter = only_source_parameter sql in
+        assert_names ~msg:sql [ "a" ] (accepted source_parameter);
+        assert_names ~msg:sql [ "b: missing attribute : name" ] (rejections source_parameter))
+        [ "SELECT s.id FROM @s AS s WHERE EXISTS (SELECT 1 FROM b WHERE b.id = s.id AND s.name = 'x')";
+          "SELECT s.id FROM @s AS s WHERE EXISTS (SELECT 1 WHERE s.name = 'x')" ]);
+  "a reusable query owns its parameters" >:: with_schema
+    [ "CREATE TABLE a (id INT NOT NULL, st TEXT NOT NULL)" ] (fun () ->
+      reuse "active" "SELECT id FROM a WHERE st = @st";
+      let r = Syntax.parse "SELECT s.id FROM @s AS s WHERE s.id > @min" in
+      let query =
+        List.find (fun (i : Source_parameter.instance) -> String.equal (Source_parameter.source_name i.candidate) "&active")
+          (List.concat_map Source_parameter.instances r.source_parameters)
+      in
+      assert_names [ "st" ] (List.map (fun (own : Source_parameter.own_param) -> own.name) query.own_params);
+      assert_names [ "min" ] (List.filter_map (function Single (p, _) -> p.id.value | _ -> None) r.typed.vars));
+]
+
 let test_join_hole_whitespace =
   let join_var sql sub =
     let j1 = String.find sql sub in
@@ -3174,6 +3453,9 @@ let run () =
     "test_nullability_rules" >::: test_nullability_rules;
     "test_nullability_narrowing" >::: test_nullability_narrowing;
     "test_fn_group_by_arg" >::: test_fn_group_by_arg;
+    "source parameter parser" >::: test_source_parameter_parser;
+    "source parameter candidates" >::: test_source_parameter_candidates;
+    "source parameter resolution" >::: test_source_parameter_resolution;
     "test_join_hole_whitespace" >::: test_join_hole_whitespace;
     "test_split_locates_statements" >:: test_split_locates_statements;
     "test_line_starts_locate_stripped_offsets" >:: test_line_starts_locate_stripped_offsets;
