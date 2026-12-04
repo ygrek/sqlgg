@@ -206,9 +206,9 @@ where the qualifier must not be taken for an alias:
   coalesce  function
   concat  function
   concat_ws  function
+  convert_tz  function
   count  function
   current_date  function
-  current_time  function
   ### complete:FRM
   replace 20:9-20:12
   EXCEPT  keyword
@@ -243,9 +243,9 @@ where the qualifier must not be taken for an alias:
   coalesce  function
   concat  function
   concat_ws  function
+  convert_tz  function
   count  function
   current_date  function
-  current_time  function
 
 A list parameter is one row typed after its element, not a choice with the element for a branch:
 
