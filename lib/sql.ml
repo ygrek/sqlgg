@@ -1511,6 +1511,7 @@ let () =
   ["timestampdiff";"timestampadd"] ||> monomorphic int [strict @@ Datetime;datetime;datetime];
   ["date_add";"date_sub"] ||> monomorphic datetime [datetime; strict @@ Datetime];
   ["date_format";"time_format"] ||> monomorphic text [datetime; text];
+  "convert_tz" |> monomorphic (nullable Datetime) [datetime; text; text];
   "str_to_date" |> monomorphic datetime [text;text];
   "any_value" |> add 1 (F (Var 0,[Var 0])); (* 'a -> 'a but not aggregate *)
   ["substring"; "sha2"] ||> monomorphic text [text; int];

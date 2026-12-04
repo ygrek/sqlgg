@@ -2466,6 +2466,8 @@ let test_datefns = [
   tt "SELECT UNIX_TIMESTAMP(CURRENT_TIMESTAMP()) AS ts_unix" [attr' ~nullability:Strict "ts_unix" Int] [];
   tt "SELECT DATE_FORMAT(CURRENT_DATE, '%Y-%m') AS date_fmt" [attr' ~nullability:Strict "date_fmt" Text] [];
   tt "SELECT TIME_FORMAT(CURRENT_TIME, '%H:%i') AS time_fmt" [attr' ~nullability:Strict "time_fmt" Text] [];
+  tt "SELECT CONVERT_TZ('2004-01-01 12:00:00', 'GMT', 'MET') AS converted_tz" [attr' ~nullability:Nullable "converted_tz" Datetime] [];
+  tt "SELECT CONVERT_TZ(@dt, 'UTC', @tz) AS converted_tz_param" [attr' ~nullability:Nullable "converted_tz_param" Datetime] [named "dt" Datetime; named "tz" Text];
   tt "SELECT DAYOFMONTH(CURRENT_DATE) AS dom" [attr' ~nullability:Strict "dom" Int] [];
   tt "SELECT DAYOFWEEK(CURRENT_DATE) AS dow" [attr' ~nullability:Strict "dow" Int] [];
   tt "SELECT DAYOFYEAR(CURRENT_DATE) AS doy" [attr' ~nullability:Strict "doy" Int] [];

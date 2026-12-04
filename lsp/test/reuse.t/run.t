@@ -61,7 +61,7 @@ and a reusable query over a missing table stays a diagnostic instead of killing 
   coalesce  function
   concat  function
   concat_ws  function
-  count  function
+  convert_tz  function
 
 Parameters of a reused query belong to its declaration: using it twice adds the
 parameter once and creates no token at either reference. Unnamed and named local
