@@ -279,7 +279,7 @@ and analyze_source acc srcs k = match srcs with
   | [] -> k acc
   | src :: rest ->
     match src with
-    | `Table _ -> analyze_source acc rest k
+    | `Table _ | `SourceParameter _ -> analyze_source acc rest k
     | `Select select_full -> analyze_select_full acc [select_full] (fun acc -> analyze_source acc rest k)
     | `Nested nested -> analyze_nested acc [nested] (fun acc -> analyze_source acc rest k)
     | `ValueRows row_values -> analyze_row_values acc [row_values] (fun acc -> analyze_source acc rest k)

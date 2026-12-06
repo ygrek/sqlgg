@@ -637,6 +637,7 @@ module Template_model = struct
     | `SubstIn ((param : _ Sql.param), _) -> [ "@" ^ name param.id ]
     | `SubstTuple (id, _) -> [ "@" ^ name id ]
     | `DynamicSelect _ | `Cond _ -> QCheck2.Test.fail_report "the model does not generate dynamic selects"
+    | `Relation _ -> QCheck2.Test.fail_report "the model does not generate source parameters"
 
   let context = Test_helpers.context "CREATE TABLE t (id INT NOT NULL, a INT NOT NULL, b INT NOT NULL)"
 
@@ -677,12 +678,220 @@ let test_narrowing_laws = [
     Narrowing_model.any_strict_conjunction Narrowing_model.marks_every_non_null);
 ]
 
+module Source_parameter_oracle = struct
+  type column = { cname : string; kind : string; nullable : bool }
+  type completeness = Exact | Conservative
+  type case = { tables : (string * column list) list; query : string; source_parameters : string list; completeness : completeness }
+
+  let ddl (name, cols) =
+    sprintf "CREATE TABLE %s (%s)" name (String.concat ", " (List.map (fun c ->
+      sprintf "%s %s%s" c.cname c.kind (if c.nullable then "" else " NOT NULL")) cols))
+
+  let show { tables; query; _ } = String.concat "\n" (List.map ddl tables @ [ query ])
+
+  let gen =
+    let open QCheck2.Gen in
+    let queries = [
+      "SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.id = r.id", ["l"; "r"], Exact;
+      "SELECT l.a FROM @l AS l JOIN @r AS r ON l.a = r.b", ["l"; "r"], Exact;
+      "SELECT l.id, r.a FROM @l AS l, @r AS r WHERE l.a = r.a AND r.id = @p", ["l"; "r"], Exact;
+      "SELECT s.a FROM @s AS s WHERE s.id = @p", ["s"], Exact;
+      "SELECT c.id FROM @s AS c JOIN @s AS p ON c.a = p.id", ["s"], Exact;
+      "SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.id = r.id WHERE l.a = 1.5", ["l"; "r"], Exact;
+      "SELECT l.a + r.b AS x FROM @l AS l, @r AS r", ["l"; "r"], Conservative;
+      "SELECT COALESCE(l.a, r.a) AS x FROM @l AS l, @r AS r WHERE l.id = r.id", ["l"; "r"], Conservative;
+      "SELECT COUNT(1) AS n WHERE (SELECT l.id FROM @l AS l) = (SELECT r.id FROM @r AS r)", ["l"; "r"], Exact;
+      "SELECT COUNT(1) AS n FROM @l AS l WHERE l.id IN (SELECT r.a FROM @r AS r)", ["l"; "r"], Exact;
+      "SELECT COUNT(1) AS n FROM (SELECT l.id FROM @l AS l) t JOIN (SELECT r.a FROM @r AS r) u ON t.id = u.a", ["l"; "r"], Exact;
+      "WITH c AS (SELECT l.id FROM @l AS l), d AS (SELECT r.a FROM @r AS r) SELECT COUNT(1) AS n FROM c JOIN d ON c.id = d.a",
+      ["l"; "r"], Exact;
+      "SELECT t.id FROM (SELECT l.id FROM @l AS l) t JOIN @r AS r ON r.a = t.id WHERE r.id = @p", ["l"; "r"], Exact;
+      "SELECT COUNT(1) AS n FROM @l AS l WHERE EXISTS (SELECT 1 FROM @r AS r WHERE r.a = l.id)", ["l"; "r"], Exact;
+    ] in
+    let column cname = map2 (fun kind nullable -> { cname; kind; nullable }) (oneof_list ["INT"; "TEXT"]) bool in
+    let table i =
+      map (fun cols -> sprintf "t%d" i, List.filter_map identity cols)
+        (flatten_list (List.map (fun c -> map2 (fun keep col -> if keep then Some col else None) bool (column c)) ["id"; "a"; "b"]))
+    in
+    int_range 1 3 >>= fun n ->
+    flatten_list (List.init n table) >>= fun tables ->
+    oneof_list queries >|= fun (query, source_parameters, completeness) ->
+    { tables = List.filter (fun (_, cols) -> cols <> []) tables; query; source_parameters; completeness }
+
+  let load tables =
+    Compile.reset ();
+    List.iter (fun table -> ignore (Syntax.parse (ddl table))) tables
+
+  let compiled sql =
+    match Syntax.parse sql with
+    | r -> Some r
+    | exception (Failure _ | Schema.Error _ | Prelude.At (_, (Failure _ | Schema.Error _))) -> None
+
+  let named_params vars =
+    List.filter_map (function
+      | Single (p, _) -> Option.map (fun n -> n, p.typ) p.id.value
+      | SingleIn _ | ChoiceIn _ | Choice _ | DynamicSelect _ | DynamicSelectJoin _ | TupleList _
+      | OptionActionChoice _ | SharedVarsGroup _ | SourceParameter _ -> None) (all_vars vars)
+
+  let column_types (r : Syntax.result) = List.map (fun (a : attr) -> a.domain) (schema_of_columns r.typed.schema)
+
+  let check_substitution ~same ~completeness query =
+    let with_source_parameters = compiled query in
+    let agree a b =
+      not (Source_parameter.equal_index (Source_parameter.index a) (Source_parameter.index b))
+      ||
+      match a, b with
+      | Source_parameter.Column_type (_, (a : attr)), Source_parameter.Column_type (_, (b : attr)) -> Type.equal a.domain b.domain
+      | Parameter_type (_, (t1, _)), Parameter_type (_, (t2, _)) -> Type.equal t1 t2
+      | Coupling_kind (_, k1), Coupling_kind (_, k2) -> Source_parameter.Kind_class.equal k1 k2
+      | (Column_type _ | Parameter_type _ | Coupling_kind _), _ -> false
+    in
+    let rec collect source_parameters evidence = function
+      | [] ->
+        if List.for_all (fun a -> List.for_all (agree a) evidence) evidence
+        then Some evidence else None
+      | (source_parameter, tname) :: rest ->
+        let instance =
+          List.find_map (fun (s : Source_parameter.t) ->
+            if String.equal s.name source_parameter then
+              List.find_opt (fun (inst : Source_parameter.instance) ->
+                match inst.candidate with
+                | Table t -> String.equal t.tn tname
+                | Query _ -> false) (Source_parameter.instances s)
+            else None) source_parameters
+        in
+        Stdlib.Option.bind instance (fun inst -> collect source_parameters (inst.evidence @ evidence) rest)
+    in
+    fun combo ->
+      let sql = List.fold_left (fun q (source_parameter, table) ->
+        String.concat (table ^ " ") (String.nsplit q ("@" ^ source_parameter ^ " "))) query combo in
+      let offered = Stdlib.Option.bind with_source_parameters (fun r ->
+        Option.map (fun evidence -> r, evidence) (collect r.source_parameters [] combo)) in
+      match offered, compiled sql with
+      | Some _, None -> QCheck2.Test.fail_reportf "unsound: accepted but does not compile: %s" sql
+      | None, None -> true
+      | None, Some full ->
+        (match completeness full with
+         | Exact -> QCheck2.Test.fail_reportf "incomplete: compiles but is rejected: %s" sql
+         | Conservative -> true)
+      | Some (r, evidence), Some full ->
+        let predicted index fallback =
+          Option.default fallback (List.find_map (fun item ->
+            if not (Source_parameter.equal_index index (Source_parameter.index item)) then None else
+            match item with
+            | Column_type (_, a) -> Some a.domain
+            | Parameter_type (_, (t, _)) -> Some t
+            | Coupling_kind _ -> None) evidence)
+        in
+        let columns = List.mapi (fun i -> predicted (Column i)) (column_types r) in
+        let actual = column_types full in
+        if not (List.equal same columns actual) then begin
+          let show ts = String.concat ", " (List.map Type.show ts) in
+          QCheck2.Test.fail_reportf "%s: predicted result types %s, actual %s" sql (show columns) (show actual)
+        end;
+        let params = List.map (fun (n, t) -> n, predicted (Parameter n) t) (named_params r.typed.vars) in
+        let actual = named_params full.typed.vars in
+        let agrees (n, t) = List.for_all (fun (n', t') -> not (String.equal n n') || same t t') actual in
+        if not (List.equal String.equal (List.map fst params) (List.map fst actual) && List.for_all agrees params) then begin
+          let show ps = String.concat ", " (List.map (fun (n, t) -> "@" ^ n ^ ": " ^ Type.show t) ps) in
+          QCheck2.Test.fail_reportf "%s: predicted parameters %s, actual %s" sql (show params) (show actual)
+        end;
+        true
+
+  let check case =
+    load case.tables;
+    let combos =
+      List.fold_left (fun acc source_parameter ->
+        List.concat_map (fun combo -> List.map (fun (t, _) -> combo @ [ source_parameter, t ]) case.tables) acc)
+        [ [] ] case.source_parameters
+    in
+    List.for_all (check_substitution ~same:Type.equal ~completeness:(fun _ -> case.completeness) case.query) combos
+end
+
+module Source_parameter_order = struct
+  open Source_parameter_oracle
+
+  type use = Compared | Made
+  type case = { column : column; use : use; query : string }
+
+  let kinds = [ "INT"; "BIGINT UNSIGNED"; "FLOAT"; "DECIMAL(10,2)"; "TEXT"; "BLOB"; "DATETIME"; "BOOLEAN"; "JSON"; "ENUM('a','b')" ]
+
+  let known =
+    List.concat (List.mapi (fun i kind ->
+      [ { cname = sprintf "k%d" i; kind; nullable = false }; { cname = sprintf "n%d" i; kind; nullable = true } ]) kinds)
+
+  let show { column; query; use = _ } = ddl ("t", [ column ]) ^ "\n" ^ query
+
+  let gen =
+    let open QCheck2.Gen in
+    let known_met =
+      oneof [
+        oneof_list [ "1"; "1.5"; "'a'"; "'2020-01-01'"; "TRUE"; "NULL" ];
+        map (fun (c : column) -> "k." ^ c.cname) (oneof_list known);
+      ]
+    in
+    let met = oneof [ known_met; return "@p" ] in
+    let met2 = oneof [ pair known_met known_met; return ("@p", "@q") ] in
+    let compared = sprintf "SELECT COUNT(1) AS n FROM k, @s AS s WHERE %s" in
+    let made = sprintf "SELECT %s AS x FROM k, @s AS s" in
+    let use =
+      oneof [
+        map2 (fun op m -> Compared, compared (sprintf "s.c %s %s" op m)) (oneof_list [ "="; "<>"; "<"; ">=" ]) met;
+        map (fun m -> Compared, compared (sprintf "%s = s.c" m)) met;
+        map (fun (a, b) -> Compared, compared (sprintf "s.c IN (%s, %s)" a b)) met2;
+        map (fun (a, b) -> Compared, compared (sprintf "s.c BETWEEN %s AND %s" a b)) met2;
+        map (fun m -> Compared, compared (sprintf "s.c IS NOT NULL AND s.c = %s" m)) met;
+        map (fun m -> Made, made (sprintf "s.c + %s" m)) met;
+        map (fun m -> Made, made (sprintf "COALESCE(s.c, %s)" m)) met;
+        map (fun m -> Made, made (sprintf "IFNULL(%s, s.c)" m)) met;
+        map (fun m -> Made, made (sprintf "CASE WHEN k.k0 > 0 THEN s.c ELSE %s END" m)) met;
+        map (fun m -> Made, made (sprintf "CASE WHEN k.k0 > 0 THEN %s ELSE s.c END" m)) met;
+        map (fun m -> Made, sprintf "SELECT s.c AS x FROM @s AS s UNION SELECT %s FROM k" m) met;
+      ]
+    in
+    map3 (fun kind nullable (use, query) -> { column = { cname = "c"; kind; nullable }; use; query })
+      (oneof_list kinds) bool use
+
+  let check { column; use; query } =
+    load [ "t", [ column ]; "k", known ];
+    let same_kind a b =
+      match Source_parameter.Kind_class.of_type a, Source_parameter.Kind_class.of_type b with
+      | Some a, Some b -> Source_parameter.Kind_class.equal a b
+      | Some _, None | None, (Some _ | None) -> false
+    in
+    let completeness full =
+      match use with
+      | Compared -> Exact
+      | Made ->
+        let result (r : Syntax.result) =
+          match r.typed.schema with
+          | [ Attr a ] -> a.value.domain
+          | [] | [ Dynamic _ ] | _ :: _ :: _ -> QCheck2.Test.fail_report "one result column expected"
+        in
+        if same_kind (result full) (result (Syntax.parse "SELECT s.c FROM t AS s")) then Exact else Conservative
+    in
+    let same (a : Type.t) (b : Type.t) =
+      Type.equal a b || same_kind a b && (Type.equal_nullability a.nullability b.nullability || Type.equal_kind b.t Json)
+    in
+    check_substitution ~same ~completeness query [ "s", "t" ]
+end
+
+let test_source_parameter_oracle = [
+  qcheck (QCheck2.Test.make ~count:300 ~print:Source_parameter_oracle.show
+    ~name:"source parameters agree with substituting every combination of tables"
+    Source_parameter_oracle.gen Source_parameter_oracle.check);
+  qcheck (QCheck2.Test.make ~count:5000 ~print:Source_parameter_order.show
+    ~name:"a column of a source parameter is compared and makes values as that column of a table does"
+    Source_parameter_order.gen Source_parameter_order.check);
+]
+
 let () =
   let suite = "qcheck laws" >::: [
     "test_type_laws" >::: test_type_laws;
     "test_meta_laws" >::: test_meta_laws;
     "test_narrowing_laws" >::: test_narrowing_laws;
     "test_template_laws" >::: test_template_laws;
+    "test_source_parameter_oracle" >::: test_source_parameter_oracle;
   ] in
   let results = run_test_tt suite in
   exit @@ if List.exists (function RFailure _ | RError _ -> true | _ -> false) results then 1 else 0

@@ -6,15 +6,19 @@ module Config: sig
   val dynamic_select : bool ref
 end
 
+type source_table
+
+val source_table_columns : source_table -> table
+
 type select_scope = {
   pos : Pos.t;
-  src_tbls : table list;
+  src_tbls : source_table list;
   cte_tables : table list;
   table_aliases : table_alias list;
 }
 
 type stmt_annotations = {
-  src_tbls : table list;
+  src_tbls : source_table list;
   cte_defs : (table located * Pos.t list) list;
   table_aliases : table_alias list;
   table_defs : (table_name located * string located list) list;
@@ -35,6 +39,7 @@ type result = {
   typed : signature;
   dialect_features : Dialect.dialect_support list;
   annotations : stmt_annotations;
+  source_parameters : Source_parameter.t list;
 }
 
 val no_stmt_annotations : stmt_annotations

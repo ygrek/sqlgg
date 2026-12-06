@@ -41,6 +41,7 @@ let rec find_param_ids l =
       | SharedVarsGroup (vars, _) -> find_param_ids vars
       | TupleList (id, _) -> [ id ]
       | DynamicSelect (id, _) -> [ id ]
+      | SourceParameter name -> [ { name with value = Some name.value } ]
       | DynamicSelectJoin _ -> [])
     l
 
