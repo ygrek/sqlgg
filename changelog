@@ -1,3 +1,13 @@
+# 20261208
+	+ ocaml: migrations runtime, state table, runner, cmdliner command
+	+ ocaml: inline [%sql], sql.Request ppx
+	+ lsp: SQL language server
+	+ sql: JSON IR and schema (-json-schema)
+	+ sql: source parameters, choose compatible relations at runtime
+	+ cli: -line-directives
+	* typing: Kleene nullability narrowing
+	* build: raise lower bounds, version via dune subst
+
 # 20260721
 	+ sql: dynamic select, pick which columns to SELECT at runtime (caml only)
 	+ sql: eliminate unused JOINs and subqueries in dynamic select

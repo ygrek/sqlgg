@@ -249,7 +249,7 @@ let render groups =
 let show_version () = print_endline Sqlgg_config.version
 
 let print_json_schema schema () =
-  Yojson.Basic.pretty_to_channel stdout (Jsonkit.Jsonschema.make schema);
+  Yojson.Basic.pretty_to_channel stdout (Jsonkit.Jsonschema.make (schema ()));
   print_newline ();
   exit 0
 

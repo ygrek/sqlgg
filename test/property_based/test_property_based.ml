@@ -186,7 +186,7 @@ module Narrowing_model = struct
   let rec gen_scalar depth =
     let open QCheck2.Gen in
     if depth <= 0 then gen_column
-    else frequency [
+    else oneof_weighted [
       5, gen_column;
       2, map2 (fun a b -> call (Arith (Source_type.depends Any)) [ a; b ])
            (gen_scalar (depth - 1)) (gen_scalar (depth - 1));
@@ -210,7 +210,7 @@ module Narrowing_model = struct
   and gen_cond depth =
     let open QCheck2.Gen in
     let scalar = gen_scalar (min depth 2) in
-    let leaf = frequency [
+    let leaf = oneof_weighted [
       4, map3 (fun op a b -> call (Comparison op) [ a; b ]) (any_of binary_comparisons) scalar scalar;
       2, map is_not_null scalar;
       2, map (fun x -> call (Comparison Is_null) [ x ]) scalar;
@@ -225,7 +225,7 @@ module Narrowing_model = struct
       1, map3 like_escape scalar scalar scalar;
     ] in
     if depth <= 0 then leaf
-    else frequency [
+    else oneof_weighted [
       3, leaf;
       3, map2 conj (gen_cond (depth - 1)) (gen_cond (depth - 1));
       3, map2 (fun a b -> call (Logical Or) [ a; b ]) (gen_cond (depth - 1)) (gen_cond (depth - 1));
@@ -504,7 +504,7 @@ module Narrowing_model = struct
   let rec gen_strict_scalar depth =
     let open QCheck2.Gen in
     if depth <= 0 then gen_column
-    else frequency [
+    else oneof_weighted [
       3, gen_column;
       2, map2 (fun a b -> call (Arith (Source_type.depends Any)) [ a; b ])
            (gen_strict_scalar (depth - 1)) (gen_strict_scalar (depth - 1));
@@ -513,7 +513,7 @@ module Narrowing_model = struct
   let any_strict_conjunction =
     let open QCheck2.Gen in
     let scalar = gen_strict_scalar 2 in
-    let atom = frequency [
+    let atom = oneof_weighted [
       3, map3 (fun op a b -> call (Comparison op) [ a; b ])
            (any_of [ Comp_equal; Comp_num_eq; Comp_num_cmp; Comp_text_cmp ]) scalar scalar;
       2, map is_not_null scalar;
@@ -526,7 +526,7 @@ module Narrowing_model = struct
       (sized_size (int_range 0 3)
          (fix (fun self depth ->
            if depth <= 0 then atom
-           else frequency [ 2, atom; 3, map2 conj (self (depth - 1)) (self (depth - 1)) ])))
+           else oneof_weighted [ 2, atom; 3, map2 conj (self (depth - 1)) (self (depth - 1)) ])))
 
   let marks_every_non_null e =
     let expected = column_set (mentions [] e) in

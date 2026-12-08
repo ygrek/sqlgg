@@ -318,7 +318,6 @@ let test2 = [
 
 let test3 = [
   tt "SELECT id FROM test WHERE str IN ( SELECT str FROM test2 )" [attr "id" Int] [];
-  "tuples" >:: (fun () -> todo "tuples");
   (* from http://stackoverflow.com/questions/1063866/sql-portability-gotchas/1063946#1063946 *)
 (*   tt "SELECT id FROM test WHERE (id, str) IN ( SELECT id, str FROM test2)" [attr "id" Int] []; *)
 ]
