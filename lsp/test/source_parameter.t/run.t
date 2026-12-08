@@ -22,10 +22,10 @@ source parameter is listed among the parameters, and a source parameter nothing 
   coalesce  function
   concat  function
   concat_ws  function
+  convert_tz  function
   count  function
   current_date  function
   current_time  function
-  current_timestamp  function
 
 A table of a subquery named as the source parameter hides it there:
 

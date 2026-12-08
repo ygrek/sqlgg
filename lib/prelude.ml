@@ -32,7 +32,7 @@ module String_set = struct
 
   let to_json set = Jsonkit.Primitives.(list_to_json string_to_json) (elements set)
   let of_json json = of_list (Jsonkit.Primitives.(list_of_json string_of_json) json)
-  let t_jsonschema = Jsonkit.Primitives.(list_jsonschema string_jsonschema)
+  let t_jsonschema () = Jsonkit.Primitives.(list_jsonschema string_jsonschema)
 end
 
 let unique_by ~key l =

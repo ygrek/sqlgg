@@ -25,7 +25,7 @@ LIMIT 10
 |}
 
 let test_stmt_jsonschema_builds _ =
-  let schema = Jsonkit.Jsonschema.make Sql.stmt_jsonschema in
+  let schema = Jsonkit.Jsonschema.make (Sql.stmt_jsonschema ()) in
   let bytes = String.length (Yojson.Basic.to_string schema) in
   assert_bool (Printf.sprintf "stmt schema too small: %d" bytes) (Int.compare bytes 1000 > 0);
   Printf.printf "Sql.stmt JSON Schema size: %d bytes\n%!" bytes
@@ -110,7 +110,7 @@ let test_manual_string_set _ =
 let test_fun_shadow_schema_contains_fun _ =
   assert_bool "schema must mention fun_ (shadow for 't still works)"
     (ExtLib.String.exists
-       (Yojson.Basic.to_string (Jsonkit.Jsonschema.make Sql.stmt_jsonschema))
+       (Yojson.Basic.to_string (Jsonkit.Jsonschema.make (Sql.stmt_jsonschema ())))
        ~sub:"fun_")
 
 let extension_prefix = "sqlgg extension not allowed: "

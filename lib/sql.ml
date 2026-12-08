@@ -331,7 +331,7 @@ module Constraints = struct
   let pp fmt s = Format.fprintf fmt "%s" (show s)
   let to_json s = [%to_json: Constraint.t list] (elements s)
   let of_json j = of_list ([%of_json: Constraint.t list] j)
-  let t_jsonschema = list_jsonschema Constraint.t_jsonschema
+  let t_jsonschema () = list_jsonschema (Constraint.t_jsonschema ())
 end
 
 module Meta = struct
@@ -778,7 +778,7 @@ type null_handling_fn_kind = Coalesce of Type.tyvar * Type.tyvar | Null_if | If_
 type source_alias = { table_name : table_name located; column_aliases : schema option } [@@deriving show, eq, json, jsonschema]
 
 open struct
-  let t = Source_type.t_jsonschema
+  let jsonschema__t = Source_type.t_jsonschema ()
 end
 
 type select_row_locking_kind = For_update | For_share [@@compact_variants]
