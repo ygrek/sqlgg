@@ -215,7 +215,7 @@ IR parsing of CREATE TABLE ... LIKE does not resolve the source table
   $ sqlgg ir - <<'EOF'
   > CREATE TABLE t2 LIKE t;
   > EOF
-  {"statements":[{"sql":"CREATE TABLE t2 LIKE t","props":[],"resolution":["Parsed",{"stmt":["Create",{"value":{"db":null,"tn":"t2"},"pos":[13,15]},["Like",{"db":null,"tn":"t"}]],"dialect_features":[{"feature":"CreateTableLike","pos":[0,0],"state":{"supported":["MySQL","TiDB"],"unsupported":["PostgreSQL","SQLite"],"unknown":[]}}]}]}]}
+  {"statements":[{"sql":"CREATE TABLE t2 LIKE t","props":[],"resolution":["Parsed",{"stmt":["Create",{"value":{"db":null,"tn":"t2"},"pos":[13,15]},["Like",{"db":null,"tn":"t"}]],"dialect_features":[{"feature":"CreateTableLike","pos":[0,0],"state":{"supported":["MySQL","TiDB","ClickHouse"],"unsupported":["PostgreSQL","SQLite"],"unknown":[]}}]}]}]}
 
   $ sqlgg -gen none - <<'EOF' 2>&1
   > CREATE TABLE t (id INT);
@@ -290,7 +290,7 @@ TiDB-only statements are rejected under other dialects
   > CREATE TABLE t (id INT);
   > CREATE TABLE t2 LIKE t;
   > EOF
-  Feature CreateTableLike is not supported for dialect PostgreSQL (supported by: MySQL, TiDB) at 
+  Feature CreateTableLike is not supported for dialect PostgreSQL (supported by: MySQL, TiDB, ClickHouse) at 
   Errors encountered, no code generated
   [1]
   $ sqlgg -gen none -dialect=postgresql - <<'EOF' 2>&1
@@ -377,4 +377,4 @@ TRUNCATE and RECOVER TABLE are IR statements
   > TRUNCATE TABLE t;
   > RECOVER TABLE t;
   > EOF
-  {"statements":[{"sql":"TRUNCATE TABLE t","props":[],"resolution":["Parsed",{"stmt":["Truncate",{"db":null,"tn":"t"}],"dialect_features":[{"feature":"TruncateTable","pos":[0,0],"state":{"supported":["MySQL","TiDB","PostgreSQL"],"unsupported":["SQLite"],"unknown":[]}}]}]},{"sql":"RECOVER TABLE t","props":[],"resolution":["Parsed",{"stmt":["RecoverTable",{"db":null,"tn":"t"}],"dialect_features":[{"feature":"RecoverTable","pos":[0,0],"state":{"supported":["TiDB"],"unsupported":["MySQL","PostgreSQL","SQLite"],"unknown":[]}}]}]}]}
+  {"statements":[{"sql":"TRUNCATE TABLE t","props":[],"resolution":["Parsed",{"stmt":["Truncate",{"db":null,"tn":"t"}],"dialect_features":[{"feature":"TruncateTable","pos":[0,0],"state":{"supported":["MySQL","TiDB","PostgreSQL","ClickHouse"],"unsupported":["SQLite"],"unknown":[]}}]}]},{"sql":"RECOVER TABLE t","props":[],"resolution":["Parsed",{"stmt":["RecoverTable",{"db":null,"tn":"t"}],"dialect_features":[{"feature":"RecoverTable","pos":[0,0],"state":{"supported":["TiDB"],"unsupported":["MySQL","PostgreSQL","SQLite","ClickHouse"],"unknown":[]}}]}]}]}

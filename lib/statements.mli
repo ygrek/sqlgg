@@ -25,8 +25,8 @@ type lexeme = [
   | `Bad_props
 ]
 
-val lexemes : string -> (Sql.Pos.t * lexeme) Seq.t
-val split : string -> t list
+val lexemes : semantics:Dialect_semantics.t -> string -> (Sql.Pos.t * lexeme) Seq.t
+val split : semantics:Dialect_semantics.t -> string -> t list
 val strip_comments : t -> t
 val unstripped_offset : t -> int -> int
 val pair_downs : t list -> (t * t option) list

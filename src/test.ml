@@ -22,7 +22,7 @@ let cmp_params p1 p2 =
     _ -> false
 
 let parse sql =
-  match Statements.split sql with
+  match Statements.split ~semantics:!Sqlgg_config.semantics sql with
   | [] -> assert_failure @@ sprintf "No statement in : %s" sql
   | stmt :: _ ->
     match Main.parse_one { stmt with props = [] } with
@@ -81,8 +81,13 @@ let tt_schema_only sql ?kind schema =
   sql >:: test
 
 let wrong sql =
-  let compile stmt = ignore (Compile.statement ~dynamic_select:Props.Off stmt) in
-  sql >:: (fun () -> ("Expected error in : " ^ sql) @? (try List.iter compile (Statements.split sql); false with _ -> true))
+  sql >:: (fun () ->
+    let semantics = !Sqlgg_config.semantics in
+    let compile stmt =
+      ignore (Compile.statement ~semantics ~dynamic_select:Props.Off stmt)
+    in
+    ("Expected error in : " ^ sql) @?
+    (try List.iter compile (Statements.split ~semantics sql); false with _ -> true))
 
 let attr ?(extra=[]) ?(meta = []) n d = make_attribute ~meta n (Some d) (Constraints.of_list extra)
 let check name sql expected = name >:: (fun () -> assert_params_with_meta (parse sql) expected)
@@ -419,7 +424,7 @@ let test_left_join = [
   tt "CREATE TABLE users (id INT NOT NULL, user_id INT NOT NULL PRIMARY KEY, name VARCHAR(255), email VARCHAR(255), account_type_id INT NULL, FOREIGN KEY (account_type_id) REFERENCES account_types(type_id))" [][];
   tt "SELECT users.name, users.email, account_types.type_name FROM users LEFT JOIN account_types ON users.account_type_id = account_types.type_id"
   [attr "name" Text ~extra:[]; attr "email" Text ~extra:[]; 
-  {name="type_name"; domain=Type.nullable Text; extra=(Constraints.of_list [Constraint.NotNull]);meta = Meta.empty();}] [];
+  {name="type_name"; domain=Type.nullable Text; extra=Constraints.empty; meta = Meta.empty();}] [];
 ]
 
 let test_coalesce = [
@@ -1190,7 +1195,7 @@ let test_meta_propagation = [
     attr' ~extra:[PrimaryKey;] ~meta:["module", "HelloWorld"] "col_1" Int;
     attr' ~extra:[NotNull;] "col_2" Int;
     attr' ~extra:[PrimaryKey;] ~meta:["module", "FooBar"] ~nullability:Nullable "col_3" Int;
-    attr' ~extra:[NotNull;] ~nullability:Nullable "col_4" Text;
+    attr' ~nullability:Nullable "col_4" Text;
   ] [];
 
   tt {|
@@ -1963,7 +1968,7 @@ let test_meta_equality =
     [attr' ~extra:[NotNull] "amount" Int] [];
 
   tt "SELECT plain.cid FROM branded LEFT JOIN plain ON branded.cid = plain.cid"
-    [attr' ~extra:[NotNull] ~nullability:Nullable ~meta:["module", "Cid"] "cid" Int] [];
+    [attr' ~nullability:Nullable ~meta:["module", "Cid"] "cid" Int] [];
 
   tt "SELECT plain.cid FROM plain LEFT JOIN branded ON branded.cid = plain.cid"
     [attr' ~extra:[NotNull] "cid" Int] [];
@@ -2314,6 +2319,15 @@ let test_operand_order =
 ]
 
 let test_multi_functions = [
+  "expand variadic signature" >:: (fun () ->
+    List.iter (fun (pattern, arity, expected) ->
+      assert_equal ~msg:(sprintf "arity %d, pattern %s" arity ([%derive.show: int list] pattern))
+        expected (Sql.multi_args ~fixed_args:[0] ~repeating_pattern:pattern arity))
+      [ [], 0, Error (`Too_few 1);
+        [], 1, Ok [0];
+        [], 2, Error (`Fixed_arity 1);
+        [1; 2], 2, Error (`Incomplete_pattern (1, 2));
+        [1; 2], 5, Ok [0; 1; 2; 1; 2] ]);
   tt "CREATE TABLE test_multi (id INT, txt1 TEXT, txt2 TEXT NULL, txt3 TEXT NOT NULL)" [] [];
   
   tt "SELECT CONCAT(txt1, txt2) as result FROM test_multi" 
@@ -2919,7 +2933,7 @@ let test_fn_group_by_arg = [
 
 let test_source_parameter_parser = [
   "FROM named parameter" >:: fun () ->
-    match (Parser.parse_stmt "SELECT COUNT(1) FROM @source AS source").stmt with
+    match (Parser.parse_stmt !Sqlgg_config.semantics "SELECT COUNT(1) FROM @source AS source").stmt with
     | Select {
         select_complete = {
           select = ({ from = Some (((`SourceParameter id, Some alias), [])); _ }, []);
@@ -2934,11 +2948,11 @@ let test_source_parameter_parser = [
 
 let with_schema ddl f () =
   Analysis.with_context (fun () ->
-    List.iter (fun sql -> ignore (Syntax.parse sql)) ddl;
+    List.iter (fun sql -> ignore (Syntax.parse !Sqlgg_config.semantics sql)) ddl;
     f ())
 
 let reuse name sql =
-  match (Parser.parse_stmt sql).stmt with
+  match (Parser.parse_stmt !Sqlgg_config.semantics sql).stmt with
   | Select select -> Shared_queries.add ~name ~sql ~select ~props:[ Props.Name name; Props.Include Props.Reuse ]
   | stmt -> assert_failure (Sql.show_stmt stmt)
 
@@ -2947,7 +2961,7 @@ let assert_names ?msg expected actual =
 
 let test_source_parameter_candidates =
   let sources () =
-    match (Syntax.parse "SELECT COUNT(1) FROM @src AS s").source_parameters with
+    match (Syntax.parse !Sqlgg_config.semantics "SELECT COUNT(1) FROM @src AS s").source_parameters with
     | [source_parameter] ->
       List.map (fun (i : Source_parameter.instance) -> Source_parameter.source_name i.candidate) (Source_parameter.instances source_parameter)
     | _ -> assert_failure "expected one source parameter"
@@ -2978,9 +2992,9 @@ let test_source_parameter_resolution =
     | [ source_parameter ] -> source_parameter
     | source_parameters -> assert_failure (sprintf "expected one source parameter, got %d" (List.length source_parameters))
   in
-  let only_source_parameter sql = source_parameter_of_result (Syntax.parse sql) in
+  let only_source_parameter sql = source_parameter_of_result (Syntax.parse !Sqlgg_config.semantics sql) in
   let both_source_parameters sql =
-    match (Syntax.parse sql).source_parameters with
+    match (Syntax.parse !Sqlgg_config.semantics sql).source_parameters with
     | [ l; r ] -> l, r
     | source_parameters -> assert_failure (sprintf "expected two source parameters, got %d" (List.length source_parameters))
   in
@@ -3041,7 +3055,7 @@ let test_source_parameter_resolution =
   "two source parameters joined on a column share its SQL kind" >:: with_schema varying_ids (fun () ->
       assert_coupled [ "id" ] "SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.id = r.id");
   "transitive comparisons share a kind, but only the projected source parameter supplies the result" >:: with_schema varying_ids (fun () ->
-      let r = Syntax.parse "SELECT x.id FROM @x AS x, @y AS y, @z AS z WHERE x.id=y.id AND y.id=z.id" in
+      let r = Syntax.parse !Sqlgg_config.semantics "SELECT x.id FROM @x AS x, @y AS y, @z AS z WHERE x.id=y.id AND y.id=z.id" in
       let kind = Source_parameter.Coupling { source_parameter = "x"; column = "id" } in
       assert_names [ "x"; "y"; "z" ] (List.map (fun (s : Source_parameter.t) -> s.name) r.source_parameters);
       List.iter2 assert_indices [ [Source_parameter.Column 0; kind]; [kind]; [kind] ] r.source_parameters);
@@ -3056,12 +3070,12 @@ let test_source_parameter_resolution =
          WHERE (CASE WHEN l.x = r.x THEN 1 ELSE 0 END, 2) IN @pairs");
   "the values of a list typed the same by every relation keep that type" >:: with_schema
     [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x TEXT)" ] (fun () ->
-      let r = Syntax.parse "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id IN @ids" in
+      let r = Syntax.parse !Sqlgg_config.semantics "SELECT COUNT(1) AS n FROM @s AS s WHERE s.id IN @ids" in
       assert_indices [] (source_parameter_of_result r);
       assert_int_list r);
   "the values of a list over a column of another source parameter get the type its relations agree on" >:: with_schema
     [ "CREATE TABLE a (id INT NOT NULL, x INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x INT NOT NULL)" ] (fun () ->
-      assert_int_list (Syntax.parse "SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.x = r.x WHERE r.id IN @ids"));
+      assert_int_list (Syntax.parse !Sqlgg_config.semantics "SELECT COUNT(1) AS n FROM @l AS l JOIN @r AS r ON l.x = r.x WHERE r.id IN @ids"));
   "analysis retains varying types for list elements and anonymous parameters" >:: with_schema varying_ids (fun () ->
       let check predicate token occurrence =
         let sql = "SELECT COUNT(1) FROM @s AS s WHERE " ^ predicate in
@@ -3079,7 +3093,7 @@ let test_source_parameter_resolution =
       let dynamic_select = !Syntax.Config.dynamic_select in
       Syntax.Config.dynamic_select := true;
       Fun.protect ~finally:(fun () -> Syntax.Config.dynamic_select := dynamic_select) (fun () ->
-        let result = Syntax.parse "SELECT s.id FROM @s AS s" in
+        let result = Syntax.parse !Sqlgg_config.semantics "SELECT s.id FROM @s AS s" in
         assert_names [ "a"; "b"; "&picked" ] (accepted (source_parameter_of_result result));
         match result.typed.schema with
         | [Dynamic (_, [{field_attr = {domain = {t = Int; _}; _}; _}])] -> ()
@@ -3125,7 +3139,7 @@ let test_source_parameter_resolution =
     [ "CREATE TABLE a (id INT NOT NULL)"; "CREATE TABLE b (id INT NOT NULL, x TEXT)"; "CREATE TABLE logs (n INT NOT NULL)" ]
     (fun () ->
       List.iter (fun sql ->
-        let r = Syntax.parse sql in
+        let r = Syntax.parse !Sqlgg_config.semantics sql in
         assert_indices ~msg:sql [] (source_parameter_of_result r);
         match r.typed.schema with
         | [ Attr { value = { domain = { t = Int; nullability = Nullable }; _ }; pos = _ } ] -> ()
@@ -3149,7 +3163,7 @@ let test_source_parameter_resolution =
     [ "CREATE TABLE a (id INT NOT NULL)" ] (fun () ->
       reuse "with_source_parameter" "SELECT s.id FROM @s AS s";
       List.iter (fun sql ->
-        match Syntax.parse sql with
+        match Syntax.parse !Sqlgg_config.semantics sql with
         | _ -> assert_failure ("expected the source parameter of the reusable query to be rejected: " ^ sql)
         | exception Prelude.At ((start, stop), Failure _) ->
           assert_equal ~cmp:String.equal ~printer:identity "&with_source_parameter" (String.sub sql start (stop - start)))
@@ -3171,7 +3185,7 @@ let test_source_parameter_resolution =
           sprintf "SELECT t.m FROM (SELECT %s AS m FROM a) t" sub;
           sprintf "SELECT a.id FROM a UNION SELECT %s" sub;
           sprintf "WITH c AS (SELECT %s AS m FROM a) SELECT c.m FROM c" sub ];
-      match Syntax.parse (sprintf "SELECT a.id FROM a WHERE (%s, a.x) IN @pairs" sub) with
+      match Syntax.parse !Sqlgg_config.semantics (sprintf "SELECT a.id FROM a WHERE (%s, a.x) IN @pairs" sub) with
       | _ -> assert_failure "the left part of a tuple list is not substituted, a source parameter there has to be rejected"
       | exception Prelude.At (_, Failure _) -> ());
   "a table alias of a subquery hides the source parameter alias" >:: with_schema name_only_on_a (fun () ->
@@ -3187,7 +3201,7 @@ let test_source_parameter_resolution =
   "a reusable query owns its parameters" >:: with_schema
     [ "CREATE TABLE a (id INT NOT NULL, st TEXT NOT NULL)" ] (fun () ->
       reuse "active" "SELECT id FROM a WHERE st = @st";
-      let r = Syntax.parse "SELECT s.id FROM @s AS s WHERE s.id > @min" in
+      let r = Syntax.parse !Sqlgg_config.semantics "SELECT s.id FROM @s AS s WHERE s.id > @min" in
       let query =
         List.find (fun (i : Source_parameter.instance) -> String.equal (Source_parameter.source_name i.candidate) "&active")
           (List.concat_map Source_parameter.instances r.source_parameters)
@@ -3252,7 +3266,8 @@ let test_join_hole_whitespace =
 
 let test_split_locates_statements () =
   let located sql =
-    List.map (fun (stmt : Statements.t) -> stmt.src.file, stmt.src.line) (Statements.split sql)
+    List.map (fun (stmt : Statements.t) -> stmt.src.file, stmt.src.line)
+      (Statements.split ~semantics:!Sqlgg_config.semantics sql)
   in
   let printer located =
     String.concat "; "
@@ -3280,7 +3295,7 @@ let test_line_starts_locate_stripped_offsets () =
     "SELECT col_a,\n  -- [sqlgg] module=M\n  col_b, /* one\n two */ col_c\nFROM t -- tail\nWHERE d = @d"
   in
   let stmt =
-    match Statements.split sql with
+    match Statements.split ~semantics:!Sqlgg_config.semantics sql with
     | [ stmt ] -> stmt
     | _ -> assert_failure "expected a single statement"
   in

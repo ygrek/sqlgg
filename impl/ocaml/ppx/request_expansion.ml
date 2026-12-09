@@ -25,6 +25,9 @@ let expand ~loc ~statement (query : Query.named) =
     | Union { ctors; _ } -> union ctors
     | Any -> [%expr Sqlgg_request.Any]
     | Row_field column -> Sqlgg.Sql.Type.uninstantiated_row_field column
+    | Compound _ ->
+      fail "type %s is not supported by [%%sql.Request] yet (no codec for containers)"
+        (Sqlgg.Sql.Type.show typ)
   in
   let native =
     scalar ~union:(fun ctors ->

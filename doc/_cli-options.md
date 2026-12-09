@@ -2,7 +2,7 @@
  Code generation:
   -gen cxx|caml|caml_io|java|xml|json|csharp|sql|none Set output language (default: none)
   -name <identifier>                                  Set output module name (default: sqlgg)
-  -params named|unnamed|oracle|postgresql|none        Output query parameters substitution (default: auto-detected from dialect, can be overridden)
+  -params <mode>                                      Output query parameters substitution: named|unnamed|oracle|postgresql|clickhouse|none (default: auto-detected from dialect, can be overridden)
   -category {all|none|[-]<category>{,<category>}+}    Only generate code for these specific query categories (possible values: DDL DQL DML DCL TCL)
   -open <file>                                        Make definitions (schema, reusable queries) from <file> available without generating code for it (unless the file is also given as an input)
   -dynamic-select                                     Generate static and dynamic version for every SELECT (dynamic allows to pick columns per call)
@@ -27,9 +27,9 @@
   -alter-lock default|none|shared|exclusive           Add LOCK policy to generated ALTER TABLE statements (MySQL only)
 
  Dialect and checks:
-  -dialect mysql|postgresql|sqlite|tidb               Set SQL dialect. Queries can only use its features
+  -dialect mysql|postgresql|sqlite|tidb|clickhouse    Set SQL dialect. Queries can only use its features. ClickHouse session settings follow the name: clickhouse,join_use_nulls=1,...
   -no-check {all|<feature>{,<feature>}+}              Disable dialect feature checks (possible features: collation|join_on_subquery|create_table_as_select|on_duplicate_key|on_conflict|straight_join|lock_in_share_mode|fulltext_index|unsigned_types|autoincrement|replace_into|row_locking|default_expr|ttl|cached_table|alter_column|alter_algorithm|alter_lock|user_defined_type|extension|on_update_timestamp|column_comment|partition_operations|recover_table|rebase_auto_id|auto_id_cache|shard_row_id_bits|index_visibility|index_comment|table_comment|database_ddl|database_charset_and_collation|truncate_table|create_table_like|rename_table|tiflash_replica|sequence_ddl|enforced_check)
-  -allow-write-notnull-null                           Accept writing a nullable value into a NOT NULL column, instead of failing (MySQL, TiDB and SQLite only)
+  -allow-write-notnull-null                           Accept writing a nullable value into a NOT NULL column, instead of failing (MySQL, TiDB and SQLite only; for ClickHouse use -dialect clickhouse,insert_null_as_default=1)
 
  Generated header:
   -no-header                                          Do not put version header in generated output

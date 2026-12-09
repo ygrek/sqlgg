@@ -59,7 +59,7 @@ module Attr_refinement = struct
       (Schema.Source.Attr.map_attr (fun attr -> { attr with meta = Meta.merge_right inherited attr.meta }) a)
 end
 
-let narrow_columns ~resolve ~constrains e =
+let narrow_columns ~(null_in_membership : Sql_semantics.Null_in_membership.t) ~resolve ~constrains e =
   let open Attr_refinement in
   let strict col =
     match resolve col with
@@ -100,17 +100,34 @@ let narrow_columns ~resolve ~constrains e =
           | (Comparison (Comp_equal | Comp_num_cmp | Comp_text_cmp | Comp_num_eq)
             | Negation | Arith _ | Like | Like_escape), _ -> parameters
           | Membership, _ :: (SelectExpr _ | Inparam _) :: _ -> []
-          | (Membership | Range), _ -> List.take 1 parameters
+          | Membership, _ ->
+            begin match null_in_membership with
+            | Null_is_unknown -> List.take 1 parameters
+            | Null_matches_nothing | Null_matches_null -> []
+            end
+          | Range, _ -> List.take 1 parameters
           | (Comparison (Not_distinct_op | Is_null | Is_not_null)
             | Quantified_comparison _
-            | Agg _ | Null_handling _ | Logical _ | Ret _ | F _ | Col_assign _ | Multi _), _ -> []
+            | Agg _ | Null_handling _ | Logical _ | Ret _ | F _ | Col_assign _ | Multi _
+            | Element_access), _ -> []
         in
         keep_all (List.map same strict_args)
       | Case c -> every_path c
       | Value _ | Param _ | Inparam _ | Choices _ | InChoice _ | InTupleList _
-      | SelectExpr _ | OptionActions _ | Of_values _ -> empty
+      | SelectExpr _ | OptionActions _ | Of_values _ | Lambda _ -> empty
       end
     | (`Holds | `Fails) as known ->
+      let membership_evidence kind expressions =
+        match null_in_membership, kind, known with
+        | (Null_is_unknown | Null_matches_nothing), `In, `Holds
+        | (Null_is_unknown | Null_matches_nothing), `NotIn, `Fails ->
+          keep_all (List.map has_value expressions)
+        | (Null_is_unknown | Null_matches_nothing), `In, `Fails
+        | (Null_is_unknown | Null_matches_nothing), `NotIn, `Holds
+        | Null_matches_null,
+          (`In | `NotIn), (`Holds | `Fails) ->
+          empty
+      in
       let required =
         match e with
         | Fun { kind = Logical ((And | Or) as op); parameters; _ } ->
@@ -123,19 +140,32 @@ let narrow_columns ~resolve ~constrains e =
           narrow e opposite
         | Fun { kind = Comparison Is_not_null; parameters = [e]; _ }
         | Fun { kind = Quantified_comparison
-                  { op = Comp_equal | Comp_num_cmp | Comp_text_cmp | Comp_num_eq; quantifier = `Any };
+                  { op = Comp_num_cmp | Comp_text_cmp | Comp_num_eq; quantifier = `Any };
                 parameters = e :: _; _ } ->
           begin match known with `Holds -> has_value e | `Fails -> empty end
+        | Fun { kind = Quantified_comparison { op = Comp_equal; quantifier = `Any }; parameters = e :: _; _ } ->
+          membership_evidence `In [e]
         | Fun { kind = Comparison Is_null; parameters = [e]; _ } ->
           begin match known with `Holds -> empty | `Fails -> has_value e end
         | Fun { kind = Quantified_comparison _; _ } -> empty
         | Case c -> every_path c
         | Choices (_, alternatives) ->
           keep_shared (List.map (fun c -> Stdlib.Option.fold ~none:empty ~some:same c.Sql.body) alternatives)
-        | InChoice (_, `In, Fun { kind = Membership; parameters = x :: _; _ }) ->
-          begin match known with `Holds -> has_value x | `Fails -> empty end
-        | InTupleList { value = { exprs; kind_in_tuple_list = `In; _ }; _ } ->
-          begin match known with `Holds -> keep_all (List.map has_value exprs) | `Fails -> empty end
+        | Fun { kind = Membership; parameters = _ :: (SelectExpr _ | Inparam _) :: _; _ } ->
+          empty
+        | Fun { kind = Membership; parameters = x :: _; _ } ->
+          begin match null_in_membership, known with
+          | Null_is_unknown, (`Holds | `Fails)
+          | Null_matches_nothing, `Holds ->
+            has_value x
+          | Null_matches_nothing, `Fails
+          | Null_matches_null, (`Holds | `Fails) ->
+            empty
+          end
+        | InChoice (_, kind, Fun { kind = Membership; parameters = x :: _; _ }) ->
+          membership_evidence kind [x]
+        | InTupleList { value = { exprs; kind_in_tuple_list; _ }; _ } ->
+          membership_evidence kind_in_tuple_list exprs
         | InChoice _ | OptionActions _ -> empty
         | e -> has_value e
       in

@@ -6,15 +6,12 @@ type t =
   | PostgreSQL [@as "postgresql"]
   | SQLite [@as "sqlite"]
   | TiDB [@as "tidb"]
+  | ClickHouse [@as "clickhouse"]
 [@@deriving eq, hash, show { with_path = false }, enumerate, to_string, of_string, json, jsonschema] [@@compact_variants]
 
 let of_yojson = function
   | `String name -> Stdlib.Option.to_result ~none:("unknown dialect " ^ name) (of_string name)
   | _ -> Error "dialect"
-
-let selected = ref MySQL
-
-let set_selected d = selected := d
 
 type feature =
   | Collation [@as "collation"]
@@ -200,7 +197,7 @@ let get_default_expr ~kind ~expr pos =
     | Case _ as e -> fold_parts (sub_exprs e)
     | Fun { parameters; _ } -> fold_parts parameters
     | Param _ | Inparam _ | Choices _ | InChoice _
-    | SelectExpr _ | InTupleList _ | OptionActions _ | Of_values _ ->
+    | SelectExpr _ | InTupleList _ | OptionActions _ | Of_values _ | Lambda _ ->
         (false, false, false)
   and fold_parts parts =
     List.fold_left
@@ -235,17 +232,10 @@ let get_default_expr ~kind ~expr pos =
     in
     only DefaultExpr dialects pos
 
-
-module Semantic = struct
-  let is_where_aliases_dialect () = !selected = SQLite
-
-  let is_non_strict_mode_is_exists () = List.mem !selected [MySQL; TiDB; SQLite]
-end
-
 open Sql
 
 let check_unsigned_type pos = function
-  | Source_type.Infer Type.UInt64 -> [get_unsigned_types pos]
+  (* Only the MySQL/TiDB UNSIGNED modifier is gated; ClickHouse UInt64 infers the same type natively. *)
   | Source_type.Int { sign = Unsigned; _ } -> [get_unsigned_types pos]
   | _ -> []
 
@@ -322,19 +312,19 @@ and analyze_nested acc nesteds k = match nesteds with
 
 and analyze_select acc sels k = match sels with
   | [] -> k acc
-  | { columns; from; where; group; having; _ } :: rest ->
+  | { columns; from; array_join; prewhere; where; group; having; _ } :: rest ->
     analyze_column acc columns (fun acc ->
       let nested_opt = option_list from in
       analyze_nested acc nested_opt (fun acc ->
-        let where_exprs = option_list where in
-        analyze_expr acc (where_exprs @ group) (fun acc ->
+        let filter_exprs = array_join_exprs array_join @ option_list prewhere @ option_list where in
+        analyze_expr acc (filter_exprs @ group) (fun acc ->
           let having_exprs = option_list having in
           analyze_expr acc having_exprs (fun acc ->
             analyze_select acc rest k))))
 
 and analyze_select_complete acc scs k = match scs with
   | [] -> k acc
-  | { select = (core, others); order; limit = _; select_row_locking } :: rest ->
+  | { select = (core, others); order; limit_by; select_row_locking; _ } :: rest ->
     let acc = match select_row_locking with
       | Some { value = For_share; pos } -> get_lock_in_share_mode pos :: acc
       | Some { value = For_update; pos } -> get_row_locking pos :: acc
@@ -342,7 +332,7 @@ and analyze_select_complete acc scs k = match scs with
     in
     let all_selects = core :: List.map snd others in
     analyze_select acc all_selects (fun acc ->
-      let order_exprs = List.map fst order in
+      let order_exprs = List.map fst order @ Option.map_default (fun { by; _ } -> by) [] limit_by in
       analyze_expr acc order_exprs (fun acc ->
         analyze_select_complete acc rest k))
 
@@ -379,7 +369,7 @@ and analyze_column_def_internal acc cds k = match cds with
           match c.value with
           | Syntax_constraint Autoincrement -> get_autoincrement c.pos :: acc, default_feature
           | On_update -> only OnUpdateTimestamp [MySQL; TiDB] c.pos :: acc, default_feature
-          | Comment _ -> only ColumnComment [MySQL; TiDB] c.pos :: acc, default_feature
+          | Comment _ -> only ColumnComment [MySQL; TiDB; ClickHouse] c.pos :: acc, default_feature
           | Collate col -> get_collation col c.pos :: acc, default_feature
           | Check (Some enforcement) -> only EnforcedCheck [MySQL; TiDB] enforcement.pos :: acc, default_feature
           | Default { expr = { value = expr; _ }; _ } ->
@@ -516,7 +506,7 @@ let rec analyze stmt =
   | Create (_, Select { value = select; pos }) ->
       let acc = get_create_table_as_select pos :: acc in
       analyze_select_full acc [select] List.rev
-  | Create (_, Like _) -> [only CreateTableLike [MySQL; TiDB] dummy_pos]
+  | Create (_, Like _) -> [only CreateTableLike [MySQL; TiDB; ClickHouse] dummy_pos]
   | Drop _ | DropView _ -> []
   | Alter { alter_actions = actions; alter_options = options; _ } ->
       let acc = List.rev_append (List.map get_alter_option options) acc in
@@ -580,6 +570,6 @@ let rec analyze stmt =
       :: collation_features
   | AlterDatabase (_, Alter_db_tiflash_replica _) ->
       [only DatabaseDdl [MySQL; TiDB; PostgreSQL] dummy_pos; only TiflashReplica [TiDB] dummy_pos]
-  | Truncate _ -> [only TruncateTable [MySQL; TiDB; PostgreSQL] dummy_pos]
+  | Truncate _ -> [only TruncateTable [MySQL; TiDB; PostgreSQL; ClickHouse] dummy_pos]
   | RecoverTable _ -> [only RecoverTable [TiDB] dummy_pos]
   | CreateSequence _ | AlterSequence _ | DropSequence _ -> [only SequenceDdl [PostgreSQL; TiDB] dummy_pos]

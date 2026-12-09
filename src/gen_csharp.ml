@@ -38,7 +38,7 @@ let quote = J.quote
 
 module L = struct
 
-let as_api_type t =
+let as_lang_type t =
   match t.Type.t with
   | Int -> "Int64"
   | Text -> "String"
@@ -54,10 +54,9 @@ let as_api_type t =
   | Json_path
   | One_or_all
   | UInt64
-  | Json -> assert false
-  | Row_field column -> Type.uninstantiated_row_field column
-
-let as_lang_type = as_api_type
+  | Json
+  | Row_field _
+  | Compound _ -> raise (Unsupported_type t)
 
 end
 
@@ -68,7 +67,7 @@ open T
 
 let get_column attr index =
   sprintf "reader.Get%s(%u)"
-    (attr.domain |> as_api_type)
+    (as_lang_type attr.domain)
     index
 
 let schema_to_string = G.Values.to_string $ G.Values.inject $ schema_to_values
@@ -221,6 +220,6 @@ let generate () name stmts =
   List.iter (fun s -> output "using %s;" s) using;
   empty_line ();
   start_ns name;
-  let names = List.mapi generate_code stmts in
+  let names = List.mapi (with_type_error_context ~generator:"C#" generate_code) stmts in
   generate_all names;
   end_ns name

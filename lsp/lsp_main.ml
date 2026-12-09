@@ -24,9 +24,6 @@ module Session = struct
   let create () =
     { documents = Document.Cache.create (); line_indexes = Line_indexes.create 16 }
 
-  let document t uri content =
-    Document.analyze ~cache:t.documents ~path:(DocumentUri.to_path uri) content
-
   let lines t ~encoding ~version uri content =
     match Line_indexes.find_opt t.line_indexes uri with
     | Some cached when Int.equal cached.version version ->
@@ -36,13 +33,8 @@ module Session = struct
       Line_indexes.replace t.line_indexes uri { version; index };
       index
 
-  let offset t ~encoding ~version uri content (pos : Position.t) =
-    let lines = lines t ~encoding ~version uri content in
-    lines, Line_index.offset lines ~line:pos.line ~character:pos.character
-
-  let cursor t ~encoding ~version uri content pos =
-    let (lines, offset) = offset t ~encoding ~version uri content pos in
-    lines, Ide.create (document t uri content) ~offset
+  let offset lines (pos : Position.t) =
+    Line_index.offset lines ~line:pos.line ~character:pos.character
 
   let locations ~encoding ~here ~lines locs =
     let indexes = Hashtbl.create 4 in
@@ -70,9 +62,7 @@ module Session = struct
         index)
       locs
 
-  let diagnostics t ~encoding ~version uri content =
-    let lines = lines t ~encoding ~version uri content in
-    let document = document t uri content in
+  let diagnostics lines document =
     document.Document.statements
     |> Array.to_seq
     |> Seq.concat_map (fun (statement : Document.checked_statement) ->
@@ -82,8 +72,7 @@ module Session = struct
         ~source:"sqlgg" ~message:(`String e.msg) ())
     |> List.of_seq
 
-  let semantic_tokens t ~encoding ~version uri content =
-    let lines = lines t ~encoding ~version uri content in
+  let semantic_tokens lines document =
     let delta (prev : Position.t) (token : Ide.token) =
       let pos = position lines (fst token.pos) in
       let stop = position lines (snd token.pos) in
@@ -101,45 +90,35 @@ module Session = struct
       [ delta_line; delta_char; stop.character - pos.character; type_index; 0 ]
     in
     let (_, deltas) =
-      Ide.semantic_tokens ~lines (document t uri content)
+      Ide.semantic_tokens ~lines document
       |> List.fold_left_map delta (Position.create ~line:0 ~character:0)
     in
-    let data = Array.of_list (List.concat deltas) in
-    SemanticTokens.create ~data ()
+    Some (SemanticTokens.create ~data:(Array.of_list (List.concat deltas)) ())
 
-  let hover t ~encoding ~version uri content pos =
-    let (lines, cursor) = cursor t ~encoding ~version uri content pos in
-    Option.bind cursor Ide.hover
+  let hover pos lines document =
+    Option.bind (Ide.create document ~offset:(offset lines pos)) Ide.hover
     |> Option.map (fun (markdown, pos) ->
       let contents =
         `MarkupContent (MarkupContent.create ~kind:MarkupKind.Markdown ~value:markdown)
       in
       Hover.create ~contents ~range:(range lines pos) ())
 
-  let definition t ~encoding ~version uri content pos =
-    let (lines, cursor) = cursor t ~encoding ~version uri content pos in
-    let here = DocumentUri.to_path uri in
-    let locs = Option.fold ~none:[] ~some:Ide.definition cursor in
-    match locations ~encoding ~here ~lines locs with
+  let definition ~encoding pos lines document =
+    let locs = Option.fold ~none:[] ~some:Ide.definition (Ide.create document ~offset:(offset lines pos)) in
+    match locations ~encoding ~here:document.Document.path ~lines locs with
     | [] -> None
     | found -> Some (`Location found)
 
-  let completion t ~encoding ~version uri content pos =
-    let (lines, offset) = offset t ~encoding ~version uri content pos in
-    let document = document t uri content in
-    let (replace, completions) = Completion.make document offset in
+  let completion pos lines document =
+    let (replace, completions) = Completion.make document (offset lines pos) in
     match completions with
     | [] -> None
     | completions ->
       let edit_range = range lines replace in
       let completion (candidate : Completion.item) =
-        CompletionItem.create ~label:candidate.label ~detail:candidate.detail
-          ~kind:candidate.kind
-          ~sortText:
-            (Printf.sprintf "%03d%s" candidate.rank candidate.label)
-          ~textEdit:(`TextEdit
-            (TextEdit.create ~range:edit_range ~newText:candidate.label))
-          ()
+        CompletionItem.create ~label:candidate.label ~detail:candidate.detail ~kind:candidate.kind
+          ~sortText:(Printf.sprintf "%03d%s" candidate.rank candidate.label)
+          ~textEdit:(`TextEdit (TextEdit.create ~range:edit_range ~newText:candidate.label)) ()
       in
       Some (`List (List.map completion completions))
 
@@ -148,36 +127,41 @@ module Session = struct
     Line_indexes.remove t.line_indexes uri
 end
 
-let run_handler ~request ~uri f =
-  match f () with
-  | result -> Ok result
+let with_document ~request ~session ~encoding ~uri ~config ~version content f =
+  let path = DocumentUri.to_path uri in
+  match
+    Document.analyze ~cache:session.Session.documents ~config ~path content
+    |> Result.map (fun document -> f (Session.lines session ~encoding ~version uri content) document)
+  with
+  | result -> Result.map_error (fun error -> `Config error) result
   | exception (Out_of_memory as exn) -> raise exn
   | exception exn ->
     Printf.eprintf "sqlgg-lsp: %s failed for %s: %s (%s)\n%s%!"
-      request (DocumentUri.to_path uri)
+      request path
       (Sqlgg.Parser_utils.message_of_exn exn) (Printexc.to_string exn)
       (Printexc.get_backtrace ());
-    Error exn
+    Error (`Unexpected exn)
 
-let project_request ~request ~uri f =
-  let config = Project.locate (DocumentUri.to_path uri) in
-  Option.bind config
-    (fun _ ->
-      let result = run_handler ~request ~uri f in
-      Result.value ~default:None result)
+let project_request ~request ~session ~encoding ~uri doc f =
+  Option.bind (Project.locate (DocumentUri.to_path uri)) (fun config ->
+    with_document ~request ~session ~encoding ~uri ~config
+      ~version:doc.Linol_lwt.Jsonrpc2.version doc.content f
+    |> Result.value ~default:None)
 
-let diagnostic_result ~request ~uri f =
-  match run_handler ~request ~uri f with
-  | Ok result -> result
-  | Error exn ->
+let diagnostic_result ~request ~session ~encoding ~uri ~config ~version content =
+  let error message =
     let start = Position.create ~line:0 ~character:0 in
     [ Diagnostic.create
         ~range:(Range.create ~start
           ~end_:(Position.create ~line:0 ~character:1))
         ~severity:DiagnosticSeverity.Error ~source:"sqlgg"
-        ~message:(`String
-          ("sqlgg-lsp: " ^ Sqlgg.Parser_utils.message_of_exn exn))
+        ~message:(`String message)
         () ]
+  in
+  match with_document ~request ~session ~encoding ~uri ~config ~version content Session.diagnostics with
+  | Ok result -> result
+  | Error (`Config config) -> error (Project.error_message config)
+  | Error (`Unexpected exn) -> error ("sqlgg-lsp: " ^ Sqlgg.Parser_utils.message_of_exn exn)
 
 let publish_diagnostics
     (notify_back : Linol_lwt.Jsonrpc2.notify_back) ~version uri diagnostics =
@@ -213,10 +197,8 @@ class sqlgg_lsp =
         match Project.locate path with
         | Some config ->
           Printf.eprintf "sqlgg-lsp: %s: schema from %s\n%!" path config;
-          diagnostic_result ~request:"didOpen" ~uri:doc.uri
-            (fun () ->
-              Session.diagnostics session ~encoding:positionEncoding
-                ~version:doc.version doc.uri content)
+          diagnostic_result ~request:"didOpen" ~session ~encoding:positionEncoding
+            ~uri:doc.uri ~config ~version:doc.version content
       | None ->
         Printf.eprintf
           "sqlgg-lsp: %s: disabled (no sqlgg.json above this file)\n%!" path;
@@ -227,11 +209,9 @@ class sqlgg_lsp =
     method on_notif_doc_did_change ~notify_back doc _changes ~old_content:_ ~new_content =
       let diagnostics =
         let config = Project.locate (DocumentUri.to_path doc.uri) in
-        Option.fold config ~none:[] ~some:(fun _ ->
-          diagnostic_result ~request:"didChange" ~uri:doc.uri
-            (fun () ->
-              Session.diagnostics session ~encoding:positionEncoding
-                ~version:doc.version doc.uri new_content))
+        Option.fold config ~none:[] ~some:(fun config ->
+          diagnostic_result ~request:"didChange" ~session ~encoding:positionEncoding
+            ~uri:doc.uri ~config ~version:doc.version new_content)
       in
       publish_diagnostics notify_back ~version:doc.version doc.uri diagnostics
 
@@ -252,32 +232,27 @@ class sqlgg_lsp =
           begin match self#find_doc identifier.TextDocumentIdentifier.uri with
           | None -> Linol_lwt.return None
           | Some state ->
-            project_request ~request:"semanticTokens" ~uri:identifier.uri
-              (fun () ->
-                Some (Session.semantic_tokens session ~encoding:positionEncoding
-                  ~version:state.Linol_lwt.Jsonrpc2.version identifier.uri state.content))
+            project_request ~request:"semanticTokens" ~session ~encoding:positionEncoding
+              ~uri:identifier.uri state Session.semantic_tokens
             |> Linol_lwt.return
           end
         | _ -> super#on_request_unhandled ~notify_back ~id req
 
     method! on_req_hover ~notify_back:_ ~id:_ ~uri ~pos ~workDoneToken:_ doc =
-      project_request ~request:"hover" ~uri (fun () ->
-        Session.hover session ~encoding:positionEncoding
-          ~version:doc.Linol_lwt.Jsonrpc2.version uri doc.content pos)
+      project_request ~request:"hover" ~session ~encoding:positionEncoding ~uri doc
+        (Session.hover pos)
       |> Linol_lwt.return
 
     method! on_req_definition ~notify_back:_ ~id:_ ~uri ~pos ~workDoneToken:_
         ~partialResultToken:_ doc =
-      project_request ~request:"definition" ~uri (fun () ->
-        Session.definition session ~encoding:positionEncoding
-          ~version:doc.Linol_lwt.Jsonrpc2.version uri doc.content pos)
+      project_request ~request:"definition" ~session ~encoding:positionEncoding ~uri doc
+        (Session.definition ~encoding:positionEncoding pos)
       |> Linol_lwt.return
 
     method! on_req_completion ~notify_back:_ ~id:_ ~uri ~pos ~ctx:_
         ~workDoneToken:_ ~partialResultToken:_ doc =
-      project_request ~request:"completion" ~uri (fun () ->
-        Session.completion session ~encoding:positionEncoding
-          ~version:doc.Linol_lwt.Jsonrpc2.version uri doc.content pos)
+      project_request ~request:"completion" ~session ~encoding:positionEncoding ~uri doc
+        (Session.completion pos)
       |> Linol_lwt.return
   end
 

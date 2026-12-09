@@ -46,6 +46,7 @@ type t = private {
   statements : checked_statement array;
   index : Symbol.t Symbol.Index.t;
   snapshot : Compile.state;
+  semantics : Dialect_semantics.t;
 }
 
 val find_statement : t -> int -> checked_statement option
@@ -57,5 +58,6 @@ module Cache : sig
   val forget : t -> string -> unit
 end
 
-val analyze : ?cache:Cache.t -> path:string -> string -> t
+(** If [config] is omitted, looks for the nearest [sqlgg.json] above [path]. *)
+val analyze : ?cache:Cache.t -> ?config:string -> path:string -> string -> (t, Project.error) result
 val recheck : t -> Statements.t -> stmt

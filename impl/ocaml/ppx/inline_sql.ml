@@ -35,16 +35,17 @@ let fail_diagnostic ~at_span ~statement { Sqlgg.Analysis.message; location } =
 
 let () =
   let schemas = ref [] in
-  let dialect = ref None in
+  let dialect_semantics = ref None in
   let params = ref Gen.From_dialect in
   Driver.add_arg "-schema"
     (Arg.String (fun file -> schemas := file :: !schemas))
     ~doc:"<file.sql> DDL for [%sql] (repeatable, replayed in the given order; relative to the preprocessed file)";
   Driver.add_arg "-dialect"
-    (Arg.Symbol
-       ( List.map Sqlgg.Dialect.to_string Sqlgg.Dialect.all,
-         fun value -> dialect := Sqlgg.Dialect.of_string value ))
-    ~doc:"<dialect> SQL dialect for [%sql], as sqlgg -dialect (default: mysql)";
+    (Arg.String (fun specification ->
+       match Sqlgg.Dialect_semantics.parse specification with
+       | Ok semantics -> dialect_semantics := Some semantics
+       | Error error -> raise (Arg.Bad (Sqlgg.Dialect_semantics.error_message error))))
+    ~doc:"<dialect[,setting=value,...]> SQL dialect and ClickHouse settings for [%sql], as sqlgg -dialect (default: mysql)";
   Driver.add_arg "-params"
     (Arg.String (fun s ->
        match Gen.params_mode_of_string s with
@@ -53,7 +54,7 @@ let () =
     ~doc:"<mode> Parameter substitution for [%sql], as sqlgg -params (default: from -dialect)";
   let schema_state =
     let loaded = ref None in
-    fun ~loc ~dialect schema_files ->
+    fun ~loc ~semantics schema_files ->
       match !loaded with
       | Some state -> state
       | None ->
@@ -65,7 +66,10 @@ let () =
                 | text -> text
                 | exception Sys_error msg -> fail ~loc "cannot read -schema file: %s" msg
               in
-              match Sqlgg.Analysis.context_of_schema_sql ~context ~dialect text with
+              match
+                Sqlgg.Analysis.context_of_schema_sql ~context
+                  ~dialect:(Sqlgg.Analysis.Checked semantics) text
+              with
               | Ok state -> state
               | Error (block, diagnostic, _) ->
                 let at_text =
@@ -108,15 +112,17 @@ let () =
           in
           (text, literal_loc, at_text))
     in
-    let selected_dialect =
-      Stdlib.Option.value !dialect ~default:Sqlgg.Dialect.MySQL
+    let semantics, dialect =
+      match !dialect_semantics with
+      | Some semantics -> semantics, Some semantics.dialect
+      | None -> Sqlgg.Dialect_semantics.default Sqlgg.Dialect.MySQL, None
     in
-    Sqlgg.Dialect.set_selected selected_dialect;
-    let params_mode = Gen.resolve_params_mode ~dialect:!dialect !params in
+    Sqlgg_config.semantics := semantics;
+    let params_mode = Gen.resolve_params_mode ~dialect !params in
     Gen.params_mode := params_mode;
-    let context = schema_state ~loc ~dialect:selected_dialect schema_files in
+    let context = schema_state ~loc ~semantics schema_files in
     let block =
-      match Sqlgg.Statements.split text with
+      match Sqlgg.Statements.split ~semantics text with
       | [ block ] -> block
       | [] -> fail ~loc:literal_loc "[%%sql] needs an SQL statement"
       | _ :: extra :: _ ->
@@ -164,12 +170,12 @@ let () =
              ( Sqlgg.Statements.unstripped_offset block first,
                Sqlgg.Statements.unstripped_offset block last ))
       in
-      match Sqlgg.Analysis.analyze ~context (Sqlgg.Statements.strip_comments block) with
+      match Sqlgg.Analysis.analyze ~semantics ~context (Sqlgg.Statements.strip_comments block) with
       | Error (diagnostic, _) -> fail_diagnostic ~at_span ~statement diagnostic
       | Ok (_, syntax) ->
         match
           Sqlgg.Analysis.dialect_diagnostics
-            ~dialect:selected_dialect syntax.dialect_features
+            ~dialect:semantics.dialect syntax.dialect_features
         with
         | diagnostic :: _ -> fail_diagnostic ~at_span ~statement diagnostic
         | [] -> syntax

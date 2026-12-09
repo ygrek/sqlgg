@@ -10,7 +10,11 @@ type doc = {
 
 let load path =
   let text = In_channel.with_open_bin path In_channel.input_all in
-  { path; text; lines = Line_index.make text; document = Document.analyze ~path text }
+  match Document.analyze ~path text with
+  | Ok document -> { path; text; lines = Line_index.make text; document }
+  | Error error ->
+    prerr_endline (Project.error_message error);
+    exit 1
 
 let position lines offset =
   let { Line_index.line; character } = Line_index.position lines offset in

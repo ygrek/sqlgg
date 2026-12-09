@@ -12,8 +12,14 @@
  (preprocess
   (pps ppx_deriving_yojson)))
 
+(executable
+ (name project_cache)
+ (modules project_cache)
+ (libraries sqlgg_lsp unix))
+
 (cram
  (deps
   %{exe:ask.exe}
   %{exe:protocol.exe}
+  %{exe:project_cache.exe}
   %{exe:../lsp_main.exe}))

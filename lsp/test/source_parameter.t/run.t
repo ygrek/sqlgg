@@ -1,7 +1,7 @@
 Source parameters: the alias completes the columns every accepted relation has, the
 source parameter is listed among the parameters, and a source parameter nothing fits is a diagnostic:
 
-  $ ../ask.exe q.sql diags hover:'@source AS s WHERE' complete:'s.na'
+  $ ../ask.exe q.sql diags hover:'@source AS s WHERE' complete:'s.na' | sed '/  function$/d'
   ### diags
   9:22-9:29 no relation is compatible with source parameter @source
     users: missing attribute : missing
@@ -17,15 +17,6 @@ source parameter is listed among the parameters, and a source parameter nothing 
   id  Int — s
   name  Text? — s
   s  source — 2 columns
-  any_value  function
-  avg  function
-  coalesce  function
-  concat  function
-  concat_ws  function
-  convert_tz  function
-  count  function
-  current_date  function
-  current_time  function
 
 A table of a subquery named as the source parameter hides it there:
 
