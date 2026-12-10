@@ -4,11 +4,17 @@ let run label f =
   Print_impl.setup_select_response [];
   f ()
 
+let run_one label f =
+  Printf.printf "=== %s ===\n%!" label;
+  Print_impl.clear_mock_responses ();
+  Print_impl.setup_select_one_response None;
+  f ()
+
 module Join_kinds = Join_kinds.Sqlgg(Print_impl)
 
 let () =
   let open Join_kinds.Inner_join in
-  run "join_kinds/inner: pick id -> join kept (INNER)" (fun () -> ignore (List.select () id ~uid:1L))
+  run_one "join_kinds/inner: pick id -> join kept (INNER)" (fun () -> ignore (select () id ~uid:1L))
 
 let () =
   let open Join_kinds.Join_using in

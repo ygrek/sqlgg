@@ -9,6 +9,7 @@ type column = {
   attr : Sql.attr;
   source_kind : Sql.Source_type.kind Sql.collated option;
   default_sql : string option;
+  declared : Declared_type.t; [@default Declared_type.Opaque] [@drop_default_if_json_equal]
 }
 [@@deriving json, jsonschema]
 
@@ -23,6 +24,11 @@ type table_ttl = { ttl_col : string; ttl_n : int; ttl_unit : string; ttl_enabled
 type stored_index = { kind : Sql.index_op_kind; cols : string list }
 [@@deriving json, jsonschema]
 
+(** Whether the PK/UNIQUE constraints on the columns are known to be the keys in force,
+    or some DDL changed keys in a way the registry cannot attribute to them *)
+type key_tracking = Tracked_keys | Untracked_key_change
+[@@deriving json, jsonschema] [@@compact_variants]
+
 type stored_table = {
   name : Sql.table_name;
   columns : column list;
@@ -30,6 +36,7 @@ type stored_table = {
   tbl_ttl : table_ttl option;
   tbl_indexes : stored_index String_map.t;
   tbl_foreign_keys : Sql.foreign_key list;
+  tbl_key_tracking : key_tracking; [@default Tracked_keys] [@drop_default_if_json_equal]
 }
 [@@deriving json, jsonschema]
 
@@ -48,7 +55,19 @@ let find_column ~name cols = List.find_opt (fun c -> col_name c = name) cols
 
 let columns_to_schema cols = List.map (fun c -> c.attr) cols
 
-let column_of_attr attr = { attr; source_kind = None; default_sql = None }
+let column_of_attr attr = { attr; source_kind = None; default_sql = None; declared = Declared_type.Opaque }
+
+let column_of_definition (col : Sql.Alter_action_attr.t) attr =
+  let source_kind = Option.map (fun (k : _ Sql.located) -> k.value) col.kind in
+  let declared =
+    Option.map_default (fun (k : _ Sql.collated) ->
+      Declared_type.of_declaration ~collation:(Sql.Alter_action_attr.collation col) k.collated)
+      Declared_type.Opaque source_kind
+  in
+  { attr; source_kind; default_sql = Sql.Alter_action_attr.default_sql col; declared }
+
+let declared_type t ~column_name =
+  Option.map_default (fun c -> c.declared) Declared_type.Opaque (find_column ~name:column_name t.columns)
 
 let no_such_table name = fail "no such table %s" (Sql.show_table_name name)
 let table_exists name = fail "table %s already exists" (Sql.show_table_name name)
@@ -82,7 +101,7 @@ let add_columns (name, cols) =
   | None ->
     store :=
       { name; columns = cols; tbl_charset = None; tbl_ttl = None;
-        tbl_indexes = String_map.empty; tbl_foreign_keys = [] }
+        tbl_indexes = String_map.empty; tbl_foreign_keys = []; tbl_key_tracking = Tracked_keys }
       :: !store
   | Some _ -> table_exists name
 
@@ -94,7 +113,14 @@ let alter name f =
   let alter_stored t = if t.name = name then f t else t in
   store := List.map alter_stored !store
 
-let alter_columns name f = alter name (fun t -> { t with columns = f t.columns })
+let alter_columns name f =
+  alter name (fun t ->
+    let columns = f t.columns in
+    (* a composite PK/UNIQUE keeps column names, which stop naming its column once that is dropped or renamed *)
+    let dangling key = not (Sql.Constraint.StringSet.for_all (fun col -> Option.is_some (find_column ~name:col columns)) key) in
+    if List.exists dangling (Sql.unique_keys (columns_to_schema columns))
+    then { t with columns; tbl_key_tracking = Untracked_key_change }
+    else { t with columns })
 
 let get_charset name = with_stored name None (fun t -> t.tbl_charset)
 
@@ -103,6 +129,8 @@ let set_charset name cs = alter name (fun t -> { t with tbl_charset = Some cs })
 let get_ttl name = with_stored name None (fun t -> t.tbl_ttl)
 
 let set_ttl name ttl = alter name (fun t -> { t with tbl_ttl = ttl })
+
+let mark_untracked_key_change name = alter name (fun t -> { t with tbl_key_tracking = Untracked_key_change })
 
 let index_find name ~index_name = with_stored name None (fun t -> String_map.find_opt index_name t.tbl_indexes)
 
@@ -179,16 +207,19 @@ let singleton_unique_col (i : stored_index) =
 let index_drop name ~index_name =
   alter name (fun t ->
     match String_map.find_opt index_name t.tbl_indexes with
-    | None -> t
+    | None -> { t with tbl_key_tracking = Untracked_key_change }
     | Some idx ->
       let tbl_indexes = String_map.remove index_name t.tbl_indexes in
-      let columns =
-        match singleton_unique_col idx with
-        | Some col when not (String_map.exists (fun _ i -> singleton_unique_col i = Some col) tbl_indexes) ->
-          remove_constraint_from_columns t.columns ~cols:[col] Sql.Constraint.Unique
-        | _ -> t.columns
+      let same_unique_key (i : stored_index) =
+        match i.kind with
+        | Sql.Unique_idx -> String_set.equal (String_set.of_list i.cols) (String_set.of_list idx.cols)
+        | Plain_idx | Fulltext_idx | Spatial_idx -> false
       in
-      { t with tbl_indexes; columns })
+      (* a unique index whose key no remaining index covers *)
+      if same_unique_key idx && not (String_map.exists (fun _ i -> same_unique_key i) tbl_indexes)
+      then { t with tbl_indexes; columns = remove_constraint_from_columns t.columns ~cols:idx.cols
+        (grouped_constraint idx.cols ~single:Sql.Constraint.Unique ~composite:Sql.Constraint.make_composite_unique) }
+      else { t with tbl_indexes })
 
 let index_rename name ~old_name ~new_name =
   alter name (fun t ->
@@ -264,6 +295,7 @@ let alter_column_pg name ~col_name (change : Sql.Alter_column_pg.t) =
     | Set_type { Sql.value = kind; _ } ->
       fun c ->
         { c with source_kind = Some kind;
+          declared = Declared_type.of_declaration ~collation:kind.collation kind.collated;
           attr = { c.attr with domain =
             { c.attr.domain with Sql.Type.t = Sql.Source_type.kind_to_type_kind kind.Sql.collated } } }
     | Set_not_null -> set_not_null true

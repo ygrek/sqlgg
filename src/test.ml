@@ -2937,6 +2937,256 @@ let with_schema ddl f () =
     List.iter (fun sql -> ignore (Syntax.parse sql)) ddl;
     f ())
 
+let test_key_cardinality =
+  let verdicts ?dialect ddl rows =
+    List.map (fun (sql, expected) ->
+      Option.map_default (fun dialect -> Dialect.show dialect ^ ": " ^ sql) sql dialect >:: fun () ->
+        let selected = !Dialect.selected in
+        Fun.protect ~finally:(fun () -> Dialect.set_selected selected) (fun () ->
+          Dialect.set_selected (Option.default Dialect.MySQL dialect);
+          with_schema ddl (fun () ->
+            assert_equal ~printer:[%derive.show: Stmt.kind] (Select expected) (Syntax.parse sql).typed.kind) ()))
+      rows
+  in
+  List.concat [
+    (* A SELECT whose base row is fixed by a key in WHERE stays at most one row when every explicit
+       INNER/LEFT JOIN binds a whole PK/UNIQUE of the joined table to values fixed on the left row.
+       Nothing is bound by a partial or optional key, a key part bound in one choice branch only,
+       a value of the joined table itself or of a later one, anything but [=] on the bare key against
+       a value of its type and collation, or a RIGHT, comma, USING, derived or CTE join. *)
+    verdicts [
+      "CREATE TABLE smm_channels (id BIGINT NOT NULL PRIMARY KEY, name TEXT)";
+      "CREATE TABLE smm_synced_posts (id BIGINT NOT NULL PRIMARY KEY, company_id BIGINT NOT NULL, channel_id BIGINT NOT NULL)";
+      "CREATE TABLE projects (id INT UNSIGNED NOT NULL PRIMARY KEY, name TEXT)";
+      "CREATE TABLE site_ownership_projects (project_id INT UNSIGNED NOT NULL, owner TEXT, UNIQUE KEY (project_id))";
+      "CREATE TABLE sa_projects (project_id INT UNSIGNED NOT NULL UNIQUE, plan TEXT)";
+      "CREATE TABLE plain (project_id INT UNSIGNED NOT NULL, v TEXT)";
+      "CREATE TABLE pair (a INT NOT NULL, b INT NOT NULL, v TEXT, PRIMARY KEY (a, b))";
+      "CREATE TABLE names (code VARCHAR(10) NOT NULL UNIQUE, n INT)";
+    ] [
+      "SELECT sp.id FROM smm_synced_posts sp JOIN smm_channels c ON sp.channel_id = c.id WHERE sp.id = @synced_post_id AND sp.company_id = @company_id", `Zero_one;
+      "SELECT projects.id, site_ownership_projects.owner, sa_projects.plan FROM projects LEFT JOIN site_ownership_projects ON site_ownership_projects.project_id = projects.id LEFT JOIN sa_projects ON sa_projects.project_id = projects.id WHERE projects.id = @project_id", `Zero_one;
+      "SELECT p.id FROM projects p JOIN pair ON pair.a = p.id AND pair.b = @b WHERE p.id = @id", `Zero_one;
+      "SELECT b.id FROM projects a JOIN projects b ON b.id = a.id WHERE a.id = @id", `Zero_one;
+      "SELECT p.id FROM projects p JOIN pair ON pair.a = p.id AND pair.b = 1 AND pair.v = 'x' AND { pair.v = @v }? WHERE p.id = @id", `Zero_one;
+      "SELECT p.id FROM projects p JOIN names ON names.code = 'abc' WHERE p.id = @id", `Zero_one;
+      "SELECT p.id FROM projects p JOIN pair ON pair.a = p.id AND @k { X { pair.b = 1 } | Y { pair.b = @y } } WHERE p.id = @id", `Zero_one;
+      "SELECT p.id FROM projects p JOIN plain ON plain.project_id = p.id WHERE p.id = @id", `Nat;
+      "SELECT p.id FROM projects p JOIN pair ON pair.a = p.id WHERE p.id = @id", `Nat;
+      "SELECT p.id FROM projects p JOIN pair ON pair.a = p.id AND { pair.b = @b }? WHERE p.id = @id", `Nat;
+      "SELECT p.id FROM projects p JOIN sa_projects s ON s.project_id = p.id WHERE { p.id = @id }?", `Nat;
+      "SELECT p.id FROM projects p JOIN pair ON pair.a = p.id AND @k { X { pair.b = 1 } | Y { pair.v = 'y' } } WHERE p.id = @id", `Nat;
+      "SELECT b.id FROM projects a JOIN projects b ON b.id = b.id WHERE a.id = @id", `Nat;
+      "SELECT b.id FROM projects a JOIN projects b ON a.id = @x WHERE a.id = @id", `Nat; (* binds the other instance *)
+      "SELECT b.id FROM projects JOIN projects b ON projects.id = @x WHERE projects.id = @id", `Nat; (* projects is the unaliased instance *)
+      "SELECT a.id FROM projects a JOIN projects b ON a.id = b.id WHERE b.id = @id", `Nat;
+      "SELECT p.id FROM projects p JOIN sa_projects s ON s.project_id = p.id WHERE s.project_id = @id", `Nat;
+      "SELECT p.id FROM projects p JOIN sa_projects s ON s.project_id = p.id WHERE p.id = s.project_id", `Nat;
+      "SELECT p.id FROM projects p JOIN sa_projects s ON s.project_id <=> p.id WHERE p.id = @id", `Nat;
+      "SELECT p.id FROM projects p JOIN sa_projects s ON s.project_id = p.id + 1 WHERE p.id = @id", `Nat;
+      "SELECT p.id FROM projects p JOIN sa_projects s ON s.project_id = p.id OR s.plan = 'x' WHERE p.id = @id", `Nat;
+      "SELECT p.id FROM projects p JOIN names ON names.code = p.name WHERE p.id = @id", `Nat;
+      "SELECT p.id FROM projects p JOIN names ON names.code COLLATE utf8mb4_general_ci = @c WHERE p.id = @id", `Nat;
+      "SELECT p.id FROM projects p JOIN names ON names.code = 'abc' COLLATE utf8mb4_bin WHERE p.id = @id", `Nat;
+      "SELECT p.id FROM projects p RIGHT JOIN sa_projects s ON s.project_id = p.id WHERE p.id = @id", `Nat;
+      "SELECT p.id FROM projects p, sa_projects s WHERE s.project_id = p.id AND p.id = @id", `Nat;
+      "SELECT owner FROM site_ownership_projects JOIN sa_projects USING (project_id) WHERE site_ownership_projects.project_id = @id", `Nat;
+      "SELECT p.id FROM projects p JOIN (SELECT project_id FROM sa_projects) s ON s.project_id = p.id WHERE p.id = @id", `Nat;
+      "WITH s AS (SELECT project_id FROM sa_projects) SELECT p.id FROM projects p JOIN s ON s.project_id = p.id WHERE p.id = @id", `Nat;
+    ];
+    (* Only keys still in force count: a VIEW or CREATE TABLE AS SELECT does not inherit PK/UNIQUE
+       from its SELECT, and DROP INDEX revokes a composite UNIQUE unless another unique index
+       covers the same columns *)
+    verdicts [
+      "CREATE TABLE root (id INT NOT NULL PRIMARY KEY)"; "CREATE TABLE child (id INT NOT NULL PRIMARY KEY, parent_id INT NOT NULL)";
+      "CREATE VIEW fanout AS SELECT root.id FROM root JOIN child ON child.parent_id = root.id";
+      "CREATE TABLE copied AS SELECT root.id FROM root JOIN child ON child.parent_id = root.id";
+      "CREATE TABLE rekeyed AS SELECT root.id FROM root"; "ALTER TABLE rekeyed ADD PRIMARY KEY (id)";
+      "CREATE TABLE composite (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY ab (a, b))"; "ALTER TABLE composite DROP INDEX ab";
+      "CREATE TABLE covered (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY ab (a, b), UNIQUE KEY ba (b, a))"; "ALTER TABLE covered DROP INDEX ab";
+      "CREATE TABLE plain_dropped (a INT NOT NULL, UNIQUE KEY ua (a), KEY ia (a))"; "DROP INDEX ia ON plain_dropped";
+    ] [
+      "SELECT root.id FROM root JOIN fanout ON fanout.id = root.id WHERE root.id = @id", `Nat;
+      "SELECT id FROM fanout WHERE id = @id", `Nat;
+      "SELECT root.id FROM root JOIN copied ON copied.id = root.id WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN composite c ON c.a = root.id AND c.b = @b WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN rekeyed r ON r.id = root.id WHERE root.id = @id", `Zero_one;
+      "SELECT root.id FROM root JOIN covered c ON c.a = root.id AND c.b = @b WHERE root.id = @id", `Zero_one;
+      "SELECT root.id FROM root JOIN plain_dropped p ON p.a = root.id WHERE root.id = @id", `Zero_one;
+    ];
+    (* A table whose keys changed in a way the registry cannot attribute takes no part in a JOIN
+       proof: DROP CONSTRAINT (constraint names are not kept), DROP INDEX of an unknown name, a
+       composite key part renamed away or dropped. The state follows RENAME and LIKE, and a recreated
+       table starts afresh; a retyped part or a renamed single-column key keeps the key. *)
+    verdicts [
+      "CREATE TABLE root (id INT NOT NULL PRIMARY KEY)";
+      "CREATE TABLE uc (a INT NOT NULL, b INT NOT NULL, CONSTRAINT uq UNIQUE (a, b))"; "ALTER TABLE uc DROP CONSTRAINT uq"; "CREATE TABLE uc_like LIKE uc";
+      "CREATE TABLE moved (a INT NOT NULL, b INT NOT NULL, CONSTRAINT uq2 UNIQUE (a, b))"; "ALTER TABLE moved DROP CONSTRAINT uq2"; "ALTER TABLE moved RENAME TO moved2";
+      "CREATE TABLE recreated (a INT NOT NULL, b INT NOT NULL, CONSTRAINT uq3 UNIQUE (a, b))"; "ALTER TABLE recreated DROP CONSTRAINT uq3";
+      "DROP TABLE recreated"; "CREATE TABLE recreated (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY ab (a, b))";
+      "CREATE TABLE named_index (a INT NOT NULL, b INT NOT NULL, CONSTRAINT uq4 UNIQUE (a, b))"; "ALTER TABLE named_index DROP INDEX uq4";
+      "CREATE TABLE inline_unique (a INT NOT NULL UNIQUE)"; "ALTER TABLE inline_unique DROP INDEX a";
+      "CREATE TABLE intact (a INT NOT NULL, b INT NOT NULL, CONSTRAINT uq5 UNIQUE (a, b))";
+      "CREATE TABLE renamed_part (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY ab (a, b))";
+      "ALTER TABLE renamed_part RENAME COLUMN a TO c"; "ALTER TABLE renamed_part ADD a INT NOT NULL";
+      "CREATE TABLE changed_part (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY ab (a, b))";
+      "ALTER TABLE changed_part CHANGE a c INT NOT NULL"; "ALTER TABLE changed_part ADD a INT NOT NULL";
+      "CREATE TABLE dropped_part (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY ab (a, b))";
+      "ALTER TABLE dropped_part DROP COLUMN a"; "ALTER TABLE dropped_part ADD a INT NOT NULL";
+      "CREATE TABLE retyped_part (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY ab (a, b))"; "ALTER TABLE retyped_part CHANGE a a BIGINT NOT NULL";
+      "CREATE TABLE renamed_single (a INT NOT NULL UNIQUE, v INT)"; "ALTER TABLE renamed_single RENAME COLUMN a TO c";
+    ] [
+      "SELECT root.id FROM root JOIN uc ON uc.a = root.id AND uc.b = @b WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN uc_like ON uc_like.a = root.id AND uc_like.b = @b WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN moved2 ON moved2.a = root.id AND moved2.b = @b WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN recreated ON recreated.a = root.id AND recreated.b = @b WHERE root.id = @id", `Zero_one;
+      "SELECT root.id FROM root JOIN named_index n ON n.a = root.id AND n.b = @b WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN inline_unique i ON i.a = root.id WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN intact i ON i.a = root.id AND i.b = @b WHERE root.id = @id", `Zero_one;
+      "SELECT root.id FROM root JOIN renamed_part o ON o.a = root.id AND o.b = @b WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN changed_part o ON o.a = root.id AND o.b = @b WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN dropped_part o ON o.a = root.id AND o.b = @b WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN retyped_part o ON o.a = root.id AND o.b = @b WHERE root.id = @id", `Zero_one;
+      "SELECT root.id FROM root JOIN renamed_single o ON o.c = root.id WHERE root.id = @id", `Zero_one;
+    ];
+    (* A unique index under an explicit collation may admit rows equal under the column collation
+       ('x' and 'X' for a NOCASE column), so such a table takes no part in a JOIN proof, whatever
+       other indexes it has; a collated plain index leaves the key alone *)
+    verdicts ~dialect:SQLite [
+      "CREATE TABLE root (id INT NOT NULL PRIMARY KEY)";
+      "CREATE TABLE words (code TEXT COLLATE NOCASE NOT NULL)"; "CREATE UNIQUE INDEX words_rtrim ON words (code COLLATE RTRIM)";
+      "CREATE UNIQUE INDEX words_nocase ON words (code)"; "DROP INDEX words_nocase ON words";
+      "CREATE TABLE keyed (code TEXT COLLATE NOCASE NOT NULL)"; "CREATE UNIQUE INDEX keyed_plain ON keyed (code)";
+      "CREATE UNIQUE INDEX keyed_rtrim ON keyed (code COLLATE RTRIM)";
+      "CREATE TABLE plain_collated (code TEXT NOT NULL UNIQUE)"; "CREATE INDEX plain_collated_nocase ON plain_collated (code COLLATE NOCASE)";
+    ] [
+      "SELECT root.id FROM root JOIN words w ON w.code = 'x' WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN keyed k ON k.code = 'x' WHERE root.id = @id", `Nat;
+      "SELECT root.id FROM root JOIN plain_collated p ON p.code = 'x' WHERE root.id = @id", `Zero_one;
+    ];
+    (* PostgreSQL may expand rows in the select list, GROUP BY or ORDER BY: an ordinary call, even of
+       a name known to the type checker or under builtin syntax, can be a set-returning overload.
+       A scalar SQL expression, and a LIMIT applied after expansion, keep the inferred upper bound. *)
+    verdicts ~dialect:PostgreSQL [
+      "CREATE TABLE root (id INT NOT NULL PRIMARY KEY, label TEXT)"; "CREATE TABLE child (id INT NOT NULL PRIMARY KEY)";
+      "CREATE TABLE pair (a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, PRIMARY KEY (a, b))";
+    ] [
+      "SELECT COALESCE(r.label, 'none') AS label FROM root r LEFT JOIN child c ON c.id = r.id WHERE r.id = @id", `Zero_one;
+      "SELECT generate_series(1, 3) AS n FROM root r LEFT JOIN child c ON c.id = r.id WHERE r.id = @id", `Nat;
+      "SELECT CAST(custom.lower(r.label) AS TEXT) AS label FROM root r LEFT JOIN child c ON c.id = r.id WHERE r.id = @id", `Nat;
+      "SELECT \"coalesce\"(r.label, 'none') AS label FROM root r LEFT JOIN child c ON c.id = r.id WHERE r.id = @id", `Nat;
+      "SELECT \"coalesce\"(r.label, 'none') AS label FROM root r LEFT JOIN child c ON c.id = r.id WHERE r.id = @id LIMIT 1", `Zero_one;
+      "SELECT IF(true, 1, 2) AS n FROM root r LEFT JOIN child c ON c.id = r.id WHERE r.id = @id", `Nat;
+      "SELECT COUNT(*) AS n FROM root r LEFT JOIN child c ON c.id = r.id WHERE r.id = @id GROUP BY lower(r.label)", `Nat;
+      "SELECT r.id FROM root r LEFT JOIN child c ON c.id = r.id WHERE r.id = @id ORDER BY lower(r.label)", `Nat;
+      "SELECT CAST(SUBSTRING(lower(r.label) FROM 1) || 'x' AS TEXT) AS label FROM root r LEFT JOIN child c ON c.id = r.id WHERE r.id = @id", `Nat;
+      "SELECT CAST(SUBSTRING(r.label FROM 1) || 'x' AS TEXT) AS label FROM root r LEFT JOIN child c ON c.id = r.id WHERE r.id = @id", `Zero_one;
+      "SELECT r.id FROM root r JOIN pair q(a, v, b) ON q.a = r.id AND q.b = @b WHERE r.id = @id", `Nat; (* q.b is pair.v *)
+    ];
+    (* A column resolves only among the tables visible at its ON clause, by alias when the table has
+       one; anything ambiguous proves nothing *)
+    verdicts [
+      "CREATE TABLE a (akey INT NOT NULL PRIMARY KEY, c INT NOT NULL UNIQUE)"; "CREATE TABLE b (bkey INT NOT NULL PRIMARY KEY, c INT NOT NULL)";
+    ] [
+      "SELECT a.akey FROM a JOIN b ON bkey = a.akey JOIN b b2 ON b2.bkey = a.akey WHERE a.akey = @p", `Zero_one;
+      "SELECT x.akey FROM a x JOIN b y ON y.bkey = a.akey WHERE a.akey = @p", `Nat;
+      "SELECT x.akey FROM a x JOIN b x ON x.bkey = 1 WHERE x.akey = @p", `Zero_one;
+      "SELECT x.akey FROM a x JOIN b x ON x.bkey = 1 WHERE x.c = @p", `Nat;
+      "SELECT a.bkey FROM a JOIN b a ON a.bkey = 1 WHERE a.c = @p", `Nat;
+    ];
+    (* A key equated to a value fixes one row only when the database compares in the key's own type,
+       collation and time zone, converting the value rather than the key. The key equality oracle of
+       the property tests checks every key type against every value source; below are the decisions
+       the dialects differ in. MySQL and TiDB compare a TIMESTAMP in session local time, where a DST
+       fold gives one local time to two instants, and two TEXT columns may differ in charset or
+       collation. *)
+    List.concat_map (fun dialect ->
+      verdicts ~dialect [
+        "CREATE TABLE root (id INT NOT NULL PRIMARY KEY, s VARCHAR(10) NOT NULL)"; "CREATE TABLE tk (k VARCHAR(10) NOT NULL PRIMARY KEY)";
+        "CREATE TABLE gk (k UUID NOT NULL PRIMARY KEY)"; "CREATE TABLE tsk (k TIMESTAMP NOT NULL PRIMARY KEY)";
+      ] [
+        "SELECT root.id FROM root JOIN tk ON tk.k = root.s WHERE root.id = @id", `Nat;
+        "SELECT k FROM gk WHERE k = '11111111-2222-3333-4444-555555555555'", `Zero_one;
+        "SELECT k FROM tsk WHERE k = @p", `Nat;
+      ]) Dialect.[MySQL; TiDB];
+    (* PostgreSQL compares two text columns alike unless one declares a COLLATE; a TIMESTAMP key takes
+       a parameter that may be a timestamptz, and converting the key to it maps two local times in a
+       DST gap to one instant, so only a string literal fixes it *)
+    verdicts ~dialect:PostgreSQL [
+      "CREATE TABLE root (id INT NOT NULL PRIMARY KEY, s TEXT NOT NULL)"; "CREATE TABLE tk (k TEXT NOT NULL PRIMARY KEY)";
+      "CREATE TABLE ck (k TEXT COLLATE \"C\" NOT NULL PRIMARY KEY)"; "CREATE TABLE tsk (k TIMESTAMP NOT NULL PRIMARY KEY)";
+    ] [
+      "SELECT root.id FROM root JOIN tk ON tk.k = root.s WHERE root.id = @id", `Zero_one;
+      "SELECT root.id FROM root JOIN ck ON ck.k = root.s WHERE root.id = @id", `Nat;
+      "SELECT k FROM tsk WHERE k = '2024-03-10 02:30:00'", `Zero_one;
+      "SELECT k FROM tsk WHERE k = @p", `Nat;
+    ];
+    (* SQLite compares two columns under the left one's collation, and a column of any declared type
+       may hold text, so a column fixes a key only when neither declares a COLLATE; any datetime is
+       stored and compared as written *)
+    verdicts ~dialect:SQLite [
+      "CREATE TABLE root (id INTEGER NOT NULL PRIMARY KEY, b BLOB NOT NULL, bc BLOB COLLATE NOCASE NOT NULL)";
+      "CREATE TABLE bk (k BLOB NOT NULL UNIQUE)"; "CREATE TABLE tsk (k TIMESTAMP NOT NULL UNIQUE)";
+    ] [
+      "SELECT root.id FROM root JOIN bk ON bk.k = root.b WHERE root.id = @id", `Zero_one;
+      "SELECT root.id FROM root JOIN bk ON bk.k = root.bc WHERE root.id = @id", `Nat;
+      "SELECT k FROM tsk WHERE k = @p", `Zero_one;
+    ];
+    (* A single table lookup takes the same decision for constants; an expression, a collated key or a
+       value from elsewhere proves nothing, and NULL matches no row. A key of a CTE keeps the type kind
+       of the stored column it passes through: that tells an integer apart, but not a TIMESTAMP from a
+       DATETIME. A column that only takes the name of a key part is no part of the key. *)
+    verdicts [
+      "CREATE TABLE t (id INT NOT NULL PRIMARY KEY, ts TIMESTAMP NOT NULL UNIQUE, at DATETIME NOT NULL UNIQUE, d DECIMAL(10,2) NOT NULL UNIQUE, s VARCHAR(10) NOT NULL UNIQUE)";
+      "CREATE TABLE pair (a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, PRIMARY KEY (a, b))";
+    ] [
+      "SELECT id FROM t WHERE id = @id", `Zero_one;
+      "SELECT id FROM t WHERE id = @id + 1", `Nat;
+      "SELECT id FROM t WHERE s COLLATE utf8mb4_bin = @s", `Nat;
+      "SELECT id FROM t WHERE ts = NULL", `Zero_one;
+      "SELECT id FROM t WHERE id = (SELECT MAX(id) FROM t)", `Nat;
+      "WITH x AS (SELECT id FROM t WHERE id > 0) SELECT id FROM x WHERE id = @id", `Zero_one;
+      "WITH x AS (SELECT s FROM t) SELECT s FROM x WHERE s = 'a'", `Zero_one;
+      "WITH x AS (SELECT ts FROM t) SELECT ts FROM x WHERE ts = @ts", `Nat;
+      "WITH x AS (SELECT at FROM t) SELECT at FROM x WHERE at = @at", `Nat;
+      "WITH x AS (SELECT d FROM t) SELECT d FROM x WHERE d = @d", `Nat;
+      "WITH x AS (SELECT a, b, v FROM pair) SELECT v FROM x WHERE a = @a AND b = @b", `Zero_one;
+      "WITH x AS (SELECT a, v AS b FROM pair) SELECT b FROM x WHERE a = @a AND b = @b", `Nat;
+    ];
+    (* The declared type follows the column through ALTER TABLE ADD, MODIFY, CHANGE, RENAME COLUMN and
+       CREATE TABLE LIKE. CREATE TABLE AS SELECT knows it, by type kind, only for a column that passed
+       a key through, and other columns of it prove nothing. *)
+    verdicts [
+      "CREATE TABLE root (id INT NOT NULL PRIMARY KEY, n INT NOT NULL)";
+      "CREATE TABLE m (k INT NOT NULL PRIMARY KEY)"; "ALTER TABLE m MODIFY k TIMESTAMP NOT NULL";
+      "CREATE TABLE c (k TIMESTAMP NOT NULL PRIMARY KEY)"; "ALTER TABLE c CHANGE k k2 BIGINT NOT NULL";
+      "CREATE TABLE a (id INT NOT NULL PRIMARY KEY)"; "ALTER TABLE a ADD COLUMN g UUID NOT NULL UNIQUE";
+      "CREATE TABLE r (k TIMESTAMP NOT NULL PRIMARY KEY)"; "ALTER TABLE r RENAME COLUMN k TO k2";
+      "CREATE TABLE g (k UUID NOT NULL PRIMARY KEY)"; "CREATE TABLE gl LIKE g";
+      "CREATE TABLE passed AS SELECT root.id FROM root"; "ALTER TABLE passed ADD PRIMARY KEY (id)";
+      "CREATE TABLE computed AS SELECT root.id + 0 AS id FROM root"; "ALTER TABLE computed ADD PRIMARY KEY (id)";
+    ] [
+      "SELECT k FROM m WHERE k = @p", `Nat;
+      "SELECT k2 FROM c WHERE k2 = @p", `Zero_one;
+      "SELECT id FROM a WHERE g = '11111111-2222-3333-4444-555555555555'", `Zero_one;
+      "SELECT k2 FROM r WHERE k2 = @p", `Nat;
+      "SELECT k FROM gl WHERE k = '11111111-2222-3333-4444-555555555555'", `Zero_one;
+      "SELECT root.id FROM root JOIN passed p ON p.id = root.n WHERE root.id = @id", `Zero_one;
+      "SELECT root.id FROM root JOIN computed p ON p.id = root.n WHERE root.id = @id", `Nat;
+    ];
+    (* PostgreSQL ALTER COLUMN TYPE sets the declared type too *)
+    verdicts ~dialect:PostgreSQL [
+      "CREATE TABLE root (id INT NOT NULL PRIMARY KEY, s TEXT NOT NULL)";
+      "CREATE TABLE t (k INT NOT NULL PRIMARY KEY)"; "ALTER TABLE t ALTER COLUMN k TYPE BIGINT";
+      "CREATE TABLE u (k INT NOT NULL PRIMARY KEY)"; "ALTER TABLE u ALTER COLUMN k TYPE UUID";
+      "CREATE TABLE v (k TEXT NOT NULL PRIMARY KEY)"; "ALTER TABLE v ALTER COLUMN k TYPE TEXT COLLATE \"C\"";
+    ] [
+      "SELECT k FROM t WHERE k = @p", `Zero_one;
+      "SELECT k FROM u WHERE k = '11111111-2222-3333-4444-555555555555'", `Zero_one;
+      "SELECT root.id FROM root JOIN v ON v.k = root.s WHERE root.id = @id", `Nat;
+    ];
+  ]
+
 let reuse name sql =
   match (Parser.parse_stmt sql).stmt with
   | Select select -> Shared_queries.add ~name ~sql ~select ~props:[ Props.Name name; Props.Include Props.Reuse ]
@@ -3451,6 +3701,7 @@ let run () =
     "test_json_additional_functions" >::: test_json_additional_functions;
     "test_cardinality" >::: test_cardinality;
     "test_cardinality_optimization_validity" >::: test_cardinality_optimization_validity;
+    "test_key_cardinality" >::: test_key_cardinality;
     "test_nullability_rules" >::: test_nullability_rules;
     "test_nullability_narrowing" >::: test_nullability_narrowing;
     "test_fn_group_by_arg" >::: test_fn_group_by_arg;

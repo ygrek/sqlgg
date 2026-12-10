@@ -9,10 +9,10 @@ Only LEFT JOIN ... ON is a candidate; USING/NATURAL blocks only preceding candid
   $ ocamlfind ocamlc -package unix,sqlgg.traits -I . -linkpkg -o run.exe join_kinds.cmo print_impl.cmo run.ml
   $ ./run.exe
   === join_kinds/inner: pick id -> join kept (INNER) ===
-  [MOCK SELECT] Connection type: [> `RO ]
+  [MOCK SELECT_ONE_MAYBE] Connection type: [> `RO ]
   [MOCK] PREPARE[1]: SELECT u.id FROM users u JOIN profiles p ON p.user_id = u.id WHERE u.id = ?
   [SQL] SELECT u.id FROM users u JOIN profiles p ON p.user_id = u.id WHERE u.id = 1
-  [MOCK] Returning 0 rows
+  [MOCK] Returning no rows
   === join_kinds/using: pick id -> join kept (USING) ===
   [MOCK SELECT] Connection type: [> `RO ]
   [MOCK] PREPARE[2]: SELECT u.id FROM users u LEFT JOIN profiles p USING (user_id) WHERE u.id = ?

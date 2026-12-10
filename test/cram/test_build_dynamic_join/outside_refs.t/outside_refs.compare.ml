@@ -241,50 +241,16 @@ module Sqlgg (T : Sqlgg_traits.M) = struct
       method shout = Cols.shout
     end
 
-    let select db (col : _ t) ~uid callback =
+    let select db (col : _ t) ~uid =
       let set_params stmt =
         let p = T.start_params stmt (1 + col.count) in
         col.set p;
         T.set_param_Int p uid;
         T.finish_params p
       in
-      T.select db
-      (Sqlgg_traits.Query.make ~sql:("SELECT " ^ col.column ^ " FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?") ~name:"complex_proj" ~kind:Sqlgg_traits.Query.(Select Nat) ())
-      set_params (fun row -> let (__sqlgg_r_col, __sqlgg_idx_after_col) = col.read row 0 in callback
-          __sqlgg_r_col)
-
-    module Fold = struct
-      let select db (col : _ t) ~uid callback acc =
-        let set_params stmt =
-          let p = T.start_params stmt (1 + col.count) in
-          col.set p;
-          T.set_param_Int p uid;
-          T.finish_params p
-        in
-        let r_acc = ref acc in
-        IO.(>>=) (T.select db
-        (Sqlgg_traits.Query.make ~sql:("SELECT " ^ col.column ^ " FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?") ~name:"complex_proj" ~kind:Sqlgg_traits.Query.(Select Nat) ())
-        set_params (fun row -> r_acc := (let (__sqlgg_r_col, __sqlgg_idx_after_col) = col.read row 0 in callback
-          __sqlgg_r_col !r_acc)))
-        (fun () -> IO.return !r_acc)
-
-    end (* module Fold *)
-
-    module List = struct
-      let select db (col : _ t) ~uid =
-        let set_params stmt =
-          let p = T.start_params stmt (1 + col.count) in
-          col.set p;
-          T.set_param_Int p uid;
-          T.finish_params p
-        in
-        let r_acc = ref [] in
-        IO.(>>=) (T.select db
-        (Sqlgg_traits.Query.make ~sql:("SELECT " ^ col.column ^ " FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?") ~name:"complex_proj" ~kind:Sqlgg_traits.Query.(Select Nat) ())
-        set_params (fun row -> r_acc := (let (__sqlgg_r_col, __sqlgg_idx_after_col) = col.read row 0 in (__sqlgg_r_col)) :: !r_acc))
-        (fun () -> IO.return (List.rev !r_acc))
-
-    end (* module List *)
+      T.select_one_maybe db
+      (Sqlgg_traits.Query.make ~sql:("SELECT " ^ col.column ^ " FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?") ~name:"complex_proj" ~kind:Sqlgg_traits.Query.(Select Zero_one) ())
+      set_params (fun row -> let (__sqlgg_r_col, __sqlgg_idx_after_col) = col.read row 0 in (__sqlgg_r_col))
 
   end
 
@@ -457,50 +423,16 @@ module Sqlgg (T : Sqlgg_traits.M) = struct
       method name = Cols.name
     end
 
-    let select db (col : _ t) ~uid callback =
+    let select db (col : _ t) ~uid =
       let set_params stmt =
         let p = T.start_params stmt (1 + col.count) in
         col.set p;
         T.set_param_Int p uid;
         T.finish_params p
       in
-      T.select db
-      (Sqlgg_traits.Query.make ~sql:("SELECT " ^ col.column ^ " FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?") ~name:"join_unreferenced" ~kind:Sqlgg_traits.Query.(Select Nat) ())
-      set_params (fun row -> let (__sqlgg_r_col, __sqlgg_idx_after_col) = col.read row 0 in callback
-          __sqlgg_r_col)
-
-    module Fold = struct
-      let select db (col : _ t) ~uid callback acc =
-        let set_params stmt =
-          let p = T.start_params stmt (1 + col.count) in
-          col.set p;
-          T.set_param_Int p uid;
-          T.finish_params p
-        in
-        let r_acc = ref acc in
-        IO.(>>=) (T.select db
-        (Sqlgg_traits.Query.make ~sql:("SELECT " ^ col.column ^ " FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?") ~name:"join_unreferenced" ~kind:Sqlgg_traits.Query.(Select Nat) ())
-        set_params (fun row -> r_acc := (let (__sqlgg_r_col, __sqlgg_idx_after_col) = col.read row 0 in callback
-          __sqlgg_r_col !r_acc)))
-        (fun () -> IO.return !r_acc)
-
-    end (* module Fold *)
-
-    module List = struct
-      let select db (col : _ t) ~uid =
-        let set_params stmt =
-          let p = T.start_params stmt (1 + col.count) in
-          col.set p;
-          T.set_param_Int p uid;
-          T.finish_params p
-        in
-        let r_acc = ref [] in
-        IO.(>>=) (T.select db
-        (Sqlgg_traits.Query.make ~sql:("SELECT " ^ col.column ^ " FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?") ~name:"join_unreferenced" ~kind:Sqlgg_traits.Query.(Select Nat) ())
-        set_params (fun row -> r_acc := (let (__sqlgg_r_col, __sqlgg_idx_after_col) = col.read row 0 in (__sqlgg_r_col)) :: !r_acc))
-        (fun () -> IO.return (List.rev !r_acc))
-
-    end (* module List *)
+      T.select_one_maybe db
+      (Sqlgg_traits.Query.make ~sql:("SELECT " ^ col.column ^ " FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?") ~name:"join_unreferenced" ~kind:Sqlgg_traits.Query.(Select Zero_one) ())
+      set_params (fun row -> let (__sqlgg_r_col, __sqlgg_idx_after_col) = col.read row 0 in (__sqlgg_r_col))
 
   end
 
@@ -511,6 +443,9 @@ module Sqlgg (T : Sqlgg_traits.M) = struct
   let create_profiles db  =
     T.execute_unprepared db (Sqlgg_traits.Query.make ~sql:("CREATE TABLE profiles (user_id INT PRIMARY KEY, bio TEXT)") ~name:"create_profiles" ~kind:Sqlgg_traits.Query.(Create "profiles") ())
 
+  module Single = struct
+  end (* module Single *)
+  
   module Fold = struct
   end (* module Fold *)
   

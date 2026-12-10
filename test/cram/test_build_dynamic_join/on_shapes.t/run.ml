@@ -4,16 +4,22 @@ let run label f =
   Print_impl.setup_select_response [];
   f ()
 
+let run_one label f =
+  Printf.printf "=== %s ===\n%!" label;
+  Print_impl.clear_mock_responses ();
+  Print_impl.setup_select_one_response None;
+  f ()
+
 module On_shapes = On_shapes.Sqlgg(Print_impl)
 
 let () =
   let open On_shapes.Param_in_on in
-  run "on_shapes/param_in_on: pick id -> join kept (param in ON)" (fun () -> ignore (List.select () id ~b:"x" ~uid:1L))
+  run_one "on_shapes/param_in_on: pick id -> join kept (param in ON)" (fun () -> ignore (select () id ~b:"x" ~uid:1L))
 
 let () =
   let open On_shapes.Extra_const_on in
-  run "on_shapes/extra_const_on: pick id -> join dropped" (fun () -> ignore (List.select () id ~uid:1L));
-  run "on_shapes/extra_const_on: pick bio -> join present" (fun () -> ignore (List.select () bio ~uid:1L))
+  run_one "on_shapes/extra_const_on: pick id -> join dropped" (fun () -> ignore (select () id ~uid:1L));
+  run_one "on_shapes/extra_const_on: pick bio -> join present" (fun () -> ignore (select () bio ~uid:1L))
 
 let () =
   let open On_shapes.On_inequality in
@@ -21,18 +27,18 @@ let () =
 
 let () =
   let open On_shapes.No_alias in
-  run "on_shapes/no_alias: pick id -> join dropped" (fun () -> ignore (List.select () id ~uid:1L));
-  run "on_shapes/no_alias: pick bio -> join present" (fun () -> ignore (List.select () bio ~uid:1L))
+  run_one "on_shapes/no_alias: pick id -> join dropped" (fun () -> ignore (select () id ~uid:1L));
+  run_one "on_shapes/no_alias: pick bio -> join present" (fun () -> ignore (select () bio ~uid:1L))
 
 let () =
   let open On_shapes.Flipped_on in
-  run "on_shapes/flipped_on: pick id -> join dropped (operand order does not matter)" (fun () -> ignore (List.select () id ~uid:1L));
-  run "on_shapes/flipped_on: pick bio -> join present" (fun () -> ignore (List.select () bio ~uid:1L))
+  run_one "on_shapes/flipped_on: pick id -> join dropped (operand order does not matter)" (fun () -> ignore (select () id ~uid:1L));
+  run_one "on_shapes/flipped_on: pick bio -> join present" (fun () -> ignore (select () bio ~uid:1L))
 
 let () =
   let open On_shapes.Const_key_on in
-  run "on_shapes/const_key_on: pick id -> join dropped (key equated to a constant)" (fun () -> ignore (List.select () id ~uid:1L));
-  run "on_shapes/const_key_on: pick bio -> join present" (fun () -> ignore (List.select () bio ~uid:1L))
+  run_one "on_shapes/const_key_on: pick id -> join dropped (key equated to a constant)" (fun () -> ignore (select () id ~uid:1L));
+  run_one "on_shapes/const_key_on: pick bio -> join present" (fun () -> ignore (select () bio ~uid:1L))
 
 let () =
   let open On_shapes.Or_in_on in

@@ -71,6 +71,11 @@ let source_type_kind_to_sql (k : Sql.Source_type.kind) = match k with
   | Float Double -> "DOUBLE"
   | Blob (PlainBlob s) -> blob_plain_name s
   | Blob (Varbinary len) -> with_len "VARBINARY" len
+  | Blob (Binary | Uuid) -> type_kind_to_sql Blob
+  | Datetime Date -> "DATE"
+  | Datetime Time -> "TIME"
+  | Datetime PlainDatetime -> "DATETIME"
+  | Datetime Timestamp -> "TIMESTAMP"
   | Text (PlainText s) -> text_plain_name s
   | Text (Char len) -> with_len "CHAR" len
   | Text (Varchar len) -> with_len "VARCHAR" len

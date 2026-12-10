@@ -44,6 +44,50 @@ SELECT name, email, age FROM users;
 - `email`: Text (nullable)
 - `age`: Int (nullable)
 
+### Key-based cardinality inference
+
+SQLgg can infer that a query returns at most one row across a chain of
+`INNER JOIN` or `LEFT JOIN` operations. The `WHERE` clause must fix a whole
+`PRIMARY KEY` or `UNIQUE` key of the base table, and each `ON` clause must
+bind a whole key of the joined table to values fixed for the current left row.
+
+```sql
+CREATE TABLE profiles (user_id INTEGER PRIMARY KEY, bio TEXT NOT NULL);
+
+-- @find_user
+SELECT u.id, p.bio
+FROM users u
+LEFT JOIN profiles p ON p.user_id = u.id
+WHERE u.id = @id;
+```
+
+With the OCaml MariaDB driver this produces `(int64 * string option) option`.
+The outer `None` means the user was not found. The inner `None` means the
+user exists but has no profile. Without uniqueness on `profiles.user_id`,
+SQLgg produces a list: a foreign key or a non-unique index is not enough.
+For a composite key, binding just some of its columns is not enough either.
+
+A key part is bound only when the database compares it in the key's own type,
+collation and time zone, so that the key index tells apart every row the
+comparison could match. Integer, text, binary, `UUID` and boolean keys are bound
+by a parameter or a literal of their type, and an integer, binary or `UUID` key
+also by a column of the same type from a table joined earlier. Two text columns
+bind only in PostgreSQL and SQLite, and only without an explicit `COLLATE`; in
+SQLite no column of the pair may declare one. A `DATE` or `DATETIME` key (any
+datetime in SQLite) is bound by a parameter, a string or a datetime literal; a PostgreSQL
+`TIMESTAMP` key only by a string literal, since a timestamptz value would map
+two local times in a DST gap to one instant. Other keys bind nothing: a MySQL or
+TiDB `TIMESTAMP` compares in session local time, where a DST fold gives two
+instants one time; a `DECIMAL` may meet its value as a double; floating-point
+types do not compare exactly, and PostgreSQL `int2`..`int8` parse as floats.
+Expressions, enums, JSON and columns whose declared type is unknown bind nothing
+either.
+
+The upper bound is a proof, not an estimate; a list means SQLgg did not
+prove the bound. In PostgreSQL an ordinary function call in the projection,
+`GROUP BY`, or `ORDER BY` can return a set, so SQLgg uses a list unless
+another construct such as `LIMIT 1` independently bounds the result.
+
 ## INSERT
 
 ```bnf

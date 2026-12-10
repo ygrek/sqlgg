@@ -656,13 +656,19 @@ module Source_type = struct
   type blob_flavor =
     | PlainBlob of lob_size option
     | Varbinary of int option
+    | Binary
+    | Uuid
     [@@deriving show, eq, json, jsonschema]
+
+  type datetime_flavor = Date | Time | PlainDatetime | Timestamp
+    [@@deriving show {with_path=false}, eq, json, jsonschema] [@@compact_variants]
 
   type kind = Infer of Type.kind
     | Int of { size : int_size option; sign : signedness; display_width : int option }
     | Float of float_precision
     | Blob of blob_flavor
     | Text of text_flavor
+    | Datetime of datetime_flavor
     [@@deriving show, eq, json, jsonschema]
 
   type t = { t : kind; nullability : Type.nullability; } [@@deriving eq, show{with_path=false}, make, json, jsonschema]
@@ -679,6 +685,7 @@ module Source_type = struct
     | Float _ -> Type.Float
     | Blob _ -> Type.Blob
     | Text _ -> Type.Text
+    | Datetime _ -> Type.Datetime
 
   let to_infer_type { t; nullability; } = { Type.t = kind_to_type_kind t; nullability }
 
@@ -848,7 +855,12 @@ and 't func =
      - fixed_args: required initial arguments [json_doc, path, val]
      - repeating_pattern: list of types that repeat [path_type, val_type]
      Valid calls: f(a,b,c) or f(a,b,c,d,e) or f(a,b,c,d,e,f,g) etc. *)
-and 't fun_ = { fn_name: string; kind: 't func; parameters: expr list; over: over option; fn_pos: Pos.t }
+and 't fun_ = { fn_name: string; kind: 't func; parameters: expr list; over: over option; fn_pos: Pos.t;
+  callee: callee; [@default Builtin_syntax] [@drop_default_if_json_equal] }
+(** what a call may resolve to, as far as its syntax tells *)
+and callee =
+  | Builtin_syntax (** operator, keyword form, OVER, name( * ) or name(DISTINCT ...): a builtin, aggregate or window function *)
+  | Ordinary_call (** plain name(args): may resolve to an overloaded set-returning function *)
 and over = { frame_has_a_row: bool }
 and case_branch = { when_: expr; then_: expr }
 and case = {
@@ -882,7 +894,7 @@ and column_kind =
 
 type columns = column list [@@deriving show]
 
-let fn ?over fn_name kind parameters = Fun { fn_name; kind; parameters; over; fn_pos = dummy_pos }
+let fn ?over ?(callee = Builtin_syntax) fn_name kind parameters = Fun { fn_name; kind; parameters; over; fn_pos = dummy_pos; callee }
 
 let with_pos pos e =
   match e with
