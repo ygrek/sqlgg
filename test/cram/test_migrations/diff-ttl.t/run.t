@@ -57,7 +57,7 @@ Returning from an explicit interval to the implicit default also emits 1h:
 TTL survives schema materialization (and parses back, closing the loop):
 
   $ sqlgg -no-header -dialect tidb -gen sql -base initial.sql -base initial.ttl.sql
-  CREATE TABLE `foo` (`id` INT NOT NULL, `created_at` DATETIME NOT NULL);
+  CREATE TABLE `foo` (`id` INT NOT NULL, `created_at` TIMESTAMP NOT NULL);
   ALTER TABLE `foo` TTL = `created_at` + INTERVAL 6 MONTH TTL_ENABLE = 'ON';
 
 The full -migrate cycle generates apply/revert code for the TTL change:

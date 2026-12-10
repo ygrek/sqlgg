@@ -24,10 +24,10 @@ References outside the projection (GROUP BY/ORDER BY/HAVING/WHERE-subquery) pin 
   [SQL] SELECT u.id FROM users u LEFT JOIN profiles p ON p.user_id = u.id GROUP BY u.id HAVING MAX(p.user_id) > 0
   [MOCK] Returning 0 rows
   === outside_refs/complex_proj: pick id -> join kept (complex expr) ===
-  [MOCK SELECT] Connection type: [> `RO ]
+  [MOCK SELECT_ONE_MAYBE] Connection type: [> `RO ]
   [MOCK] PREPARE[4]: SELECT u.id FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?
   [SQL] SELECT u.id FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = 1
-  [MOCK] Returning 0 rows
+  [MOCK] Returning no rows
   === outside_refs/subq_in_where: pick id -> join kept (subquery in WHERE) ===
   [MOCK SELECT] Connection type: [> `RO ]
   [MOCK] PREPARE[5]: SELECT u.id FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id IN (SELECT user_id FROM profiles)
@@ -39,7 +39,7 @@ References outside the projection (GROUP BY/ORDER BY/HAVING/WHERE-subquery) pin 
   [SQL] SELECT u.id FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE bio = 'x'
   [MOCK] Returning 0 rows
   === outside_refs/unreferenced: pick id -> join rendered statically ===
-  [MOCK SELECT] Connection type: [> `RO ]
+  [MOCK SELECT_ONE_MAYBE] Connection type: [> `RO ]
   [MOCK] PREPARE[7]: SELECT u.id FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?
   [SQL] SELECT u.id FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = 1
-  [MOCK] Returning 0 rows
+  [MOCK] Returning no rows

@@ -4,6 +4,12 @@ let run label f =
   Print_impl.setup_select_response [];
   f ()
 
+let run_one label f =
+  Printf.printf "=== %s ===\n%!" label;
+  Print_impl.clear_mock_responses ();
+  Print_impl.setup_select_one_response None;
+  f ()
+
 module Outside_refs = Outside_refs.Sqlgg(Print_impl)
 
 let () =
@@ -20,7 +26,7 @@ let () =
 
 let () =
   let open Outside_refs.Complex_proj in
-  run "outside_refs/complex_proj: pick id -> join kept (complex expr)" (fun () -> ignore (List.select () id ~uid:1L))
+  run_one "outside_refs/complex_proj: pick id -> join kept (complex expr)" (fun () -> ignore (select () id ~uid:1L))
 
 let () =
   let open Outside_refs.Subq_in_where in
@@ -32,4 +38,4 @@ let () =
 
 let () =
   let open Outside_refs.Join_unreferenced in
-  run "outside_refs/unreferenced: pick id -> join rendered statically" (fun () -> ignore (List.select () id ~uid:1L))
+  run_one "outside_refs/unreferenced: pick id -> join rendered statically" (fun () -> ignore (select () id ~uid:1L))

@@ -227,7 +227,8 @@ let get_default_expr ~kind ~expr pos =
         However, you can only use expressions, not literals, to define default values for these data types.
        *)
       | Value _ when List.exists (fun x ->
-          Option.map_default (Sql.Source_type.equal_kind (Sql.Source_type.Infer x)) false kind) [Json; Text; Blob] -> all_except [ TiDB ]
+          Option.map_default (Sql.Source_type.equal_kind x) false kind)
+          Sql.Source_type.[Infer Json; Infer Text; Infer Blob; Blob Binary; Blob Uuid] -> all_except [ TiDB ]
       | _ -> all
     in
     let dialects =
@@ -240,6 +241,70 @@ module Semantic = struct
   let is_where_aliases_dialect () = !selected = SQLite
 
   let is_non_strict_mode_is_exists () = List.mem !selected [MySQL; TiDB; SQLite]
+
+  (** PostgreSQL permits set-returning routines outside FROM. SQLgg's function registry
+      has typing rules, not a catalog of PostgreSQL overloads and their row counts. *)
+  let call_rows (callee : Sql.callee) =
+    match !selected, callee with
+    | (MySQL | TiDB | SQLite), (Builtin_syntax | Ordinary_call)
+    | PostgreSQL, Builtin_syntax -> `One
+    | PostgreSQL, Ordinary_call -> `Any_number
+
+  (** How many of the keys that a PRIMARY KEY or UNIQUE on the [key] column tells apart can
+      satisfy [key = value]. One only when the comparison takes [value] to the key's own type,
+      collation and time zone; taking the key to the value's may make distinct keys equal. *)
+  let key_match (key : Declared_type.t) value =
+    match key, value with
+    (* the NULL literal, which no comparison with [=] holds for *)
+    | (Opaque | Declared _), `Literal Sql.Type.Any -> `One_key
+    | Opaque, (`Literal _ | `Param _ | `Column _) -> `Many_keys
+    | Declared { family; collation }, `Column (Declared_type.Declared { family = value_family; collation = value_collation })
+      when Declared_type.equal_family family value_family ->
+      (match family, !selected, collation, value_collation with
+       | (Integer | Binary | Uuid), (MySQL | TiDB | PostgreSQL), _, _
+       | (Integer | Binary | Uuid | Text), SQLite, Default_collation, Default_collation
+       | Text, PostgreSQL, Default_collation, Default_collation -> `One_key
+       (* SQLite compares under the left operand's collation, and a column of any type may hold text *)
+       | (Integer | Binary | Uuid | Text), SQLite, _, _
+       | Text, PostgreSQL, _, _
+       (* a column charset may be narrower than the other column's, or the collations differ *)
+       | Text, (MySQL | TiDB), _, _
+       | (Boolean | Temporal _), (MySQL | TiDB | PostgreSQL | SQLite), _, _ ->
+         `Many_keys)
+    | Declared _, `Column (Declared_type.Declared _ | Opaque) -> `Many_keys
+    | Declared { family; collation = _ }, (`Literal kind | `Param kind as constant) ->
+      (* a string literal and an untyped parameter take the key's type; a typed value keeps its own *)
+      let constant =
+        match constant, (kind : Sql.Type.kind) with
+        | `Param _, Any -> Some `Untyped_param
+        | `Literal _, StringLiteral _ -> Some `String_literal
+        | (`Literal _ | `Param _), Int | `Param _, UInt64 -> Some `Int
+        | `Param _, Text -> Some `Text
+        | (`Literal _ | `Param _), Blob -> Some `Bytes
+        | (`Literal _ | `Param _), Bool -> Some `Bool
+        | (`Literal _ | `Param _), Datetime -> Some `Datetime
+        | `Literal _, (UInt64 | Text | Any) | `Param _, StringLiteral _
+        | (`Literal _ | `Param _), (Float | Decimal _ | Union _ | FloatingLiteral _ | Json_path | One_or_all | Json | Row_field _) ->
+          None
+      in
+      let accepted =
+        match family, !selected with
+        | Integer, (MySQL | TiDB | PostgreSQL | SQLite) -> [`Int; `Untyped_param]
+        | Text, (MySQL | TiDB | PostgreSQL | SQLite) -> [`Text; `String_literal; `Untyped_param]
+        | Binary, (MySQL | TiDB | PostgreSQL | SQLite) -> [`Bytes; `String_literal; `Untyped_param]
+        | Uuid, (MySQL | TiDB | PostgreSQL | SQLite) -> [`String_literal; `Untyped_param]
+        | Boolean, (MySQL | TiDB | PostgreSQL | SQLite) -> [`Bool; `Untyped_param]
+        | Temporal (Date | PlainDatetime), (MySQL | TiDB) | Temporal Date, PostgreSQL | Temporal _, SQLite ->
+          [`Datetime; `String_literal; `Untyped_param]
+        (* the datetime value may be CURRENT_TIMESTAMP and a parameter may be bound, as a timestamptz:
+           converting the key to it maps two local times in a DST gap to one instant *)
+        | Temporal Timestamp, PostgreSQL -> [`String_literal]
+        (* MySQL compares a TIMESTAMP in session local time, where a DST fold gives two instants one time *)
+        | Temporal (Time | Timestamp), (MySQL | TiDB) | Temporal (Time | PlainDatetime), PostgreSQL -> []
+      in
+      (match constant with
+       | Some constant when List.mem constant accepted -> `One_key
+       | Some _ | None -> `Many_keys)
 end
 
 open Sql

@@ -886,12 +886,233 @@ let test_source_parameter_oracle = [
 ]
 
 let () =
+(* [f] sees the tables of [ddl] alone, under [dialect]; the registries and the dialect are put back after it *)
+let with_schema dialect ddl f =
+  let selected = !Dialect.selected in
+  Fun.protect ~finally:(fun () -> Dialect.set_selected selected) (fun () ->
+    Analysis.with_context (fun () ->
+      Dialect.set_selected dialect;
+      List.iter (fun ddl -> ignore (Syntax.parse ddl)) ddl;
+      f ()))
+in
+let test_join_cardinality_laws =
+  let module Model = struct
+    type join = Inner | Left
+    type key = Primary | Unique
+    type stage = { join : join; key : key; suffix : int list }
+    type case = { lookup : int; prefix : stage list; last : stage; omitted : int }
+    type proof = Complete | Drop_component of int | Drop_constraint
+
+    let gen =
+      let open QCheck2.Gen in
+      let stage =
+        map3 (fun join key suffix -> { join; key; suffix })
+          (oneof_list [Inner; Left]) (oneof_list [Primary; Unique]) (list_size (int_range 0 3) (int_range 0 7))
+      in
+      triple (int_range 0 7) (list_size (int_range 0 3) stage) stage >>= fun (lookup, prefix, last) ->
+      int_range 0 (List.length last.suffix) >|= fun omitted ->
+      { lookup; prefix; last; omitted }
+
+    (* the proof applies to the last stage; each stage joins [k0] to the previous [v] and the rest of
+       its key to literals *)
+    let sql { lookup; prefix; last; _ } proof =
+      let stages = List.map (fun stage -> stage, Complete) prefix @ [last, proof] in
+      let columns stage = List.init (1 + List.length stage.suffix) (sprintf "k%d") in
+      let ddl = "CREATE TABLE root (v INT NOT NULL PRIMARY KEY)" :: List.mapi (fun i (stage, proof) ->
+        let fields = List.map (fun name -> name ^ " INT NOT NULL") (columns stage @ ["v"]) in
+        let key = String.concat ", " (columns stage) in
+        let fields =
+          match proof, stage.key with
+          | Drop_constraint, (Primary | Unique) -> fields
+          | (Complete | Drop_component _), Primary -> fields @ [sprintf "PRIMARY KEY (%s)" key]
+          | (Complete | Drop_component _), Unique -> fields @ [sprintf "UNIQUE (%s)" key]
+        in
+        sprintf "CREATE TABLE stage%d (%s)" i (String.concat ", " fields)) stages
+      in
+      let joins = List.mapi (fun i (stage, proof) ->
+        let equalities = List.mapi (fun n (name, value) ->
+          match proof with
+          | Drop_component omitted when omitted = n -> "TRUE"
+          | Complete | Drop_constraint | Drop_component _ -> sprintf "a%d.%s = %s" (i + 1) name value)
+          (List.combine (columns stage) (sprintf "a%d.v" i :: List.map string_of_int stage.suffix))
+        in
+        let join = match stage.join with Inner -> "JOIN" | Left -> "LEFT JOIN" in
+        sprintf "%s stage%d AS a%d ON %s" join i (i + 1) (String.concat " AND " equalities)) stages
+      in
+      ddl, sprintf "SELECT a%d.v FROM root AS a0 %s WHERE a0.v = %d" (List.length stages) (String.concat " " joins) lookup
+  end in
+  let check case proof expected =
+    let ddl, sql = Model.sql case proof in
+    let kind = with_schema Dialect.MySQL ddl (fun () -> (Syntax.parse sql).typed.kind) in
+    if kind <> Stmt.Select expected then
+      QCheck2.Test.fail_reportf "Expected %s, got %s:\n%s;"
+        (Stmt.show_kind (Select expected)) (Stmt.show_kind kind) (String.concat ";\n" (ddl @ [sql]));
+    true
+  in
+  [
+    qcheck (QCheck2.Test.make ~count:500 ~name:"a key lookup and a chain of full key joins bound the result to one row"
+      Model.gen (fun case -> check case Complete `Zero_one));
+    qcheck (QCheck2.Test.make ~count:500 ~name:"dropping any key equality of the last join loses the bound"
+      Model.gen (fun case -> check case (Drop_component case.omitted) `Nat));
+    qcheck (QCheck2.Test.make ~count:500 ~name:"dropping the key constraint of the last table loses the bound"
+      Model.gen (fun case -> check case Drop_constraint `Nat));
+  ]
+in
+let test_key_equality_oracle =
+  let module Model = struct
+    type key =
+      | Integer | Unsigned | Collated_integer | Text | Collated_text | Binary | Uuid | Boolean
+      | Date | Time | Datetime | Timestamp | Decimal | Float | Json | Enum
+    type param = Int_param | Text_param | Blob_param | Bool_param | Datetime_param | Double_param
+    type value =
+      | Int_literal | String_literal | Hex_literal | Bool_literal | Datetime_literal | Current_timestamp
+      | Float_literal | Null_literal | Untyped_param | Typed_param of param | Expression
+      | Column of key
+    type side = Key_left | Key_right
+
+    let keys : Dialect.t -> key list = function
+      | MySQL | TiDB ->
+        [Integer; Unsigned; Text; Collated_text; Binary; Uuid; Boolean; Date; Time; Datetime; Timestamp;
+         Decimal; Float; Json; Enum]
+      | PostgreSQL -> [Integer; Text; Collated_text; Binary; Uuid; Boolean; Date; Time; Timestamp; Decimal; Float; Json]
+      | SQLite ->
+        [Integer; Collated_integer; Text; Collated_text; Binary; Boolean; Date; Time; Datetime; Timestamp;
+         Decimal; Float]
+
+    let ddl (dialect : Dialect.t) = function
+      | Integer -> "BIGINT"
+      | Unsigned -> "INT UNSIGNED"
+      | Collated_integer -> "INTEGER COLLATE NOCASE"
+      | Text -> (match dialect with MySQL | TiDB -> "VARCHAR(10)" | PostgreSQL | SQLite -> "TEXT")
+      | Collated_text ->
+        (match dialect with
+         | MySQL | TiDB -> "VARCHAR(10) COLLATE utf8mb4_bin"
+         | PostgreSQL -> "TEXT COLLATE \"C\""
+         | SQLite -> "TEXT COLLATE NOCASE")
+      | Binary -> (match dialect with MySQL | TiDB -> "VARBINARY(16)" | PostgreSQL -> "bytea" | SQLite -> "BLOB")
+      | Uuid -> "UUID"
+      | Boolean -> "BOOLEAN"
+      | Date -> "DATE"
+      | Time -> "TIME"
+      | Datetime -> "DATETIME"
+      | Timestamp -> "TIMESTAMP"
+      | Decimal -> "DECIMAL(30,25)"
+      | Float -> (match dialect with MySQL | TiDB -> "DOUBLE" | PostgreSQL -> "int8" | SQLite -> "REAL")
+      | Json -> "JSON"
+      | Enum -> "ENUM('a', 'b')"
+
+    let sql = function
+      | Int_literal -> "1"
+      | String_literal -> "'a'"
+      | Hex_literal -> "x'01'"
+      | Bool_literal -> "TRUE"
+      | Datetime_literal -> "TIMESTAMP '2024-11-03 01:30:00'"
+      | Current_timestamp -> "CURRENT_TIMESTAMP"
+      | Float_literal -> "1.5"
+      | Null_literal -> "NULL"
+      | Untyped_param -> "@v"
+      | Typed_param param ->
+        "@v::" ^ (match param with
+          | Int_param -> "INT" | Text_param -> "TEXT" | Blob_param -> "BLOB" | Bool_param -> "BOOLEAN"
+          | Datetime_param -> "DATETIME" | Double_param -> "DOUBLE")
+      | Expression -> "@v + 1"
+      | Column _ -> "root.v"
+
+    (* The safety matrix restated: [key = value] fixes one stored key when the database takes the
+       value to the key's type, collation and time zone. Beyond the matrix: NULL matches no row, a
+       hex literal is a string of bytes, and a PostgreSQL TIMESTAMP keeps only the string literal
+       since CURRENT_TIMESTAMP, a timestamptz, parses like a datetime literal. *)
+    let expected (dialect : Dialect.t) key value =
+      let local_datetime =
+        match key, dialect with
+        | (Date | Datetime), (MySQL | TiDB) | Date, PostgreSQL | (Date | Time | Datetime | Timestamp), SQLite -> true
+        | _ -> false
+      in
+      let at_most_one =
+        match key, value with
+        | _, Null_literal -> true
+        | _, Expression -> false
+        | (Integer | Unsigned), Column (Integer | Unsigned)
+        | Binary, Column Binary
+        | Uuid, Column Uuid -> true
+        | Text, Column Text -> (match dialect with PostgreSQL | SQLite -> true | MySQL | TiDB -> false)
+        | _, Column _ -> false
+        | (Integer | Unsigned | Collated_integer), (Int_literal | Untyped_param | Typed_param Int_param)
+        | (Text | Collated_text), (String_literal | Untyped_param | Typed_param Text_param)
+        | Binary, (String_literal | Hex_literal | Untyped_param | Typed_param Blob_param)
+        | Uuid, (String_literal | Untyped_param)
+        | Boolean, (Bool_literal | Untyped_param | Typed_param Bool_param) -> true
+        | _, (String_literal | Datetime_literal | Current_timestamp | Untyped_param | Typed_param Datetime_param)
+          when local_datetime -> true
+        | Timestamp, String_literal -> dialect = PostgreSQL
+        | _ -> false
+      in
+      if at_most_one then `Zero_one else `Nat
+
+    let every_case =
+      List.concat_map (fun dialect ->
+        let values =
+          [Int_literal; String_literal; Hex_literal; Bool_literal; Datetime_literal; Current_timestamp;
+           Float_literal; Null_literal; Untyped_param; Expression]
+          @ List.map (fun param -> Typed_param param) [Int_param; Text_param; Blob_param; Bool_param; Datetime_param; Double_param]
+          @ List.map (fun key -> Column key) (keys dialect)
+        in
+        List.concat_map (fun key ->
+          List.concat_map (fun value -> List.map (fun side -> dialect, key, value, side) [Key_left; Key_right]) values)
+          (keys dialect))
+        Dialect.[MySQL; TiDB; PostgreSQL; SQLite]
+
+    let print (dialect, key, value, side) =
+      let value = match value with Column v -> sprintf "root.v %s" (ddl dialect v) | v -> sql v in
+      sprintf "%s: k %s, %s = %s" (Dialect.show dialect) (ddl dialect key)
+        (match side with Key_left -> "k" | Key_right -> "value") value
+
+    let verdict ((dialect, key, value, side) as case) =
+      let column = match value with Column v -> ddl dialect v | _ -> "INT" in
+      with_schema dialect [
+        sprintf "CREATE TABLE root (id INT NOT NULL PRIMARY KEY, v %s NOT NULL)" column;
+        sprintf "CREATE TABLE kt (k %s NOT NULL PRIMARY KEY)" (ddl dialect key);
+      ] (fun () ->
+        let equality =
+          match side with
+          | Key_left -> sprintf "kt.k = %s" (sql value)
+          | Key_right -> sprintf "%s = kt.k" (sql value)
+        in
+        let single = sprintf "SELECT kt.k FROM kt WHERE %s" equality in
+        let joined = sprintf "SELECT root.id FROM root JOIN kt ON %s WHERE root.id = @id" equality in
+        let queries = match value with Column _ -> [joined] | _ -> [single; joined] in
+        (* sqlgg rejects comparing, say, an integer key to a string literal *)
+        match List.map (fun sql -> sql, (Syntax.parse sql).typed.kind) queries with
+        | exception Failure _ -> `Ill_typed
+        | kinds ->
+          let expected = Stmt.Select (expected dialect key value) in
+          match List.filter (fun (_, kind) -> kind <> expected) kinds with
+          | [] -> `Agrees
+          | (sql, kind) :: _ ->
+            `Disagrees (sprintf "%s\n%s: expected %s, got %s" (print case) sql
+              (Stmt.show_kind expected) (Stmt.show_kind kind)))
+  end in
+  [
+    ("every declared key type and value source agrees with the key equality oracle" >:: fun () ->
+      let checked =
+        List.fold_left (fun checked case ->
+          match Model.verdict case with
+          | `Agrees -> checked + 1
+          | `Ill_typed -> checked
+          | `Disagrees report -> assert_failure report) 0 Model.every_case
+      in
+      assert_bool (sprintf "only %d well-typed cases" checked) (3 * checked > List.length Model.every_case));
+  ]
+in
+
   let suite = "qcheck laws" >::: [
     "test_type_laws" >::: test_type_laws;
     "test_meta_laws" >::: test_meta_laws;
     "test_narrowing_laws" >::: test_narrowing_laws;
     "test_template_laws" >::: test_template_laws;
     "test_source_parameter_oracle" >::: test_source_parameter_oracle;
+    "key join cardinality laws" >::: test_join_cardinality_laws;
+    "key equality oracle" >::: test_key_equality_oracle;
   ] in
   let results = run_test_tt suite in
   exit @@ if List.exists (function RFailure _ | RError _ -> true | _ -> false) results then 1 else 0

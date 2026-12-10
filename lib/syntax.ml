@@ -449,8 +449,45 @@ end = struct
     Option.map_default (String_set.mem (Sql.join_source_name source).tn) true
 end
 
-let matches_at_most_one_row ~env table expr =
-  let module SS = Constraint.StringSet in
+(* Whether the equalities of [expr] bind a whole key out of [keys]. [column] tells a column of the
+   keyed row, by its name, from a column fixed before that row, each with its declared type. *)
+let binds_unique_key ~keys ~column expr =
+  let operand = function
+    | Sql.Param ({ typ; _ }, _) -> `Value (`Param (Source_type.kind_to_type_kind typ.t))
+    | Value { collated; collation = None } -> `Value (`Literal collated.t)
+    | Column { collated; collation = None } ->
+      (match column collated with
+       | `Keyed _ as keyed -> keyed
+       | `Fixed declared -> `Value (`Column declared)
+       | `Unknown -> `Unknown)
+    | Column _ | Value _ | Inparam _ | Choices _ | InChoice _ | Fun _ | SelectExpr _
+    | InTupleList _ | OptionActions _ | Case _ | Of_values _ -> `Unknown
+  in
+  let bound_part a b =
+    match operand a, operand b with
+    | `Keyed (name, key), `Value value | `Value value, `Keyed (name, key) ->
+      (match Dialect.Semantic.key_match key value with `One_key -> Some name | `Many_keys -> None)
+    | (`Keyed _ | `Value _ | `Unknown), (`Keyed _ | `Value _ | `Unknown) -> None
+  in
+  let open Constraint.StringSet in
+  let rec bound_parts = function
+    | Sql.Fun { kind = Logical And; parameters; _ } ->
+      List.fold_left (fun acc e -> union acc (bound_parts e)) empty parameters
+    | Fun { kind = Comparison Comp_equal; parameters = [a; b]; _ } ->
+      b |> bound_part a |> Option.map_default singleton empty
+    | Choices (_, branches) ->
+      let of_branch c = Stdlib.Option.fold ~none:empty ~some:bound_parts c.body in
+      (match branches with
+       | [] -> empty
+       | hd :: tl -> List.fold_left (fun acc b -> inter acc (of_branch b)) (of_branch hd) tl)
+    | Fun _ | Value _ | Param _ | Inparam _ | Column _ | Of_values _ | SelectExpr _
+    | InChoice _ | OptionActions _ | InTupleList _ | Case _ -> empty
+  in
+  let bound = bound_parts expr in
+  List.exists (fun k -> subset k bound) keys
+
+(* [from] is the FROM clause that [table] is a source of *)
+let matches_at_most_one_row ~env ~from table expr =
   let table_name = Sql.join_source_name table in
   let belongs (a : table_name Schema.Source.Attr.t) =
     List.exists (fun (s : table_name) -> s.tn = table_name.tn) a.sources
@@ -460,32 +497,22 @@ let matches_at_most_one_row ~env table expr =
       (fun a -> if belongs a then Some a.Schema.Source.Attr.attr else None)
       env.schema
   in
-  let keys = unique_keys table_attrs in
-  let independent_of_table e =
-    not (Table_refs.may_refer table (Table_refs.of_expr ~env e))
+  let declared (column : table_name Schema.Source.Attr.t) =
+    let stored src =
+      Stdlib.Option.bind src.rsrc_physical_table (fun (table : join_source) ->
+        if List.equal equal_table_name column.sources (table.table :: Stdlib.Option.to_list table.alias)
+        then Tables.find_stored table.table else None)
+    in
+    match List.filter_map stored (Option.map_default From.sources [] from) with
+    | [ table ] -> Tables.declared_type table ~column_name:column.attr.name
+    | [] -> Declared_type.of_query_column column.attr
+    | _ :: _ :: _ -> Declared_type.Opaque
   in
-  let bound1 a b =
-    match as_column ~env a with
-    | Some attr when belongs attr && independent_of_table b ->
-      Some attr.Schema.Source.Attr.attr.name
-    | _ -> None
-  in
-  let bound_part a b = match bound1 a b with Some _ as r -> r | None -> bound1 b a in
-  let rec bound_parts = function
-    | Sql.Fun { kind = Logical And; parameters; _ } ->
-      List.fold_left (fun acc e -> SS.union acc (bound_parts e)) SS.empty parameters
-    | Fun { kind = Comparison Comp_equal; parameters = [a; b]; _ } ->
-      b |> bound_part a |> Option.map_default SS.singleton SS.empty
-    | Choices (_, branches) ->
-      let of_branch c = Stdlib.Option.fold ~none:SS.empty ~some:bound_parts c.body in
-      (match branches with
-       | [] -> SS.empty
-       | hd :: tl -> List.fold_left (fun acc b -> SS.inter acc (of_branch b)) (of_branch hd) tl)
-    | Fun _ | Value _ | Param _ | Inparam _ | Column _ | Of_values _ | SelectExpr _
-    | InChoice _ | OptionActions _ | InTupleList _ | Case _ -> SS.empty
-  in
-  let bound = bound_parts expr in
-  List.exists (fun k -> SS.subset k bound) keys
+  binds_unique_key ~keys:(unique_keys table_attrs) expr ~column:(fun col ->
+    match resolve_column_opt ~env col with
+    | Some attr when belongs attr -> `Keyed (attr.attr.name, declared attr)
+    | Some attr -> `Fixed (declared attr)
+    | None -> `Unknown)
 
 module Table_elimination = struct
 
@@ -510,7 +537,7 @@ module Table_elimination = struct
       in
       match kind, cond, src.rsrc_physical_table with
       | Schema.Join.Left, Schema.Join.On e, Some table
-        when not (has_params e) && matches_at_most_one_row ~env table e ->
+        when not (has_params e) && matches_at_most_one_row ~env ~from table e ->
         Some { table; join }
       | _ -> None
     in
@@ -1111,7 +1138,7 @@ and resolve_column_assignments ~env l =
     let assign e =
       let e = push_meta ~meta_of:(meta_of ~env) resolved.attr.meta e in
       Fun { fn_name = "col_assign"; kind = Col_assign { ret_t = Var 0; col_t = Var 0; arg_t = Var 0 };
-            parameters = [Value typ; e]; over = None; fn_pos = Sql.dummy_pos }
+            parameters = [Value typ; e]; over = None; fn_pos = Sql.dummy_pos; callee = Builtin_syntax }
     in
     match expr with
     (* FIXME hack, should propagate properly *)
@@ -1482,15 +1509,62 @@ and eval_select ~order env { source_pos; columns; from; where; group; having; } 
   (* ORDER BY, HAVING, GROUP BY allow have column without explicit referring to source if it's specified in SELECT *)
   let env = { env with schema = update_schema_with_aliases env.schema final_schema' } in
   let cardinality =
+    (* [visible] are the tables joined so far, latest first; [keyed] is the position of the one that
+       matches at most one row once [cond] binds its whole PK/UNIQUE to values fixed before it *)
+    let key_joins_keep_at_most_one_row { From.base; joins } where =
+      let instance src =
+        Stdlib.Option.bind src.rsrc_physical_table (fun (table : join_source) ->
+          match Tables.find_stored table.table with
+          | Some ({ tbl_key_tracking = Tracked_keys; _ } as stored) ->
+            Some (join_source_name table, Schema.Source.to_schema src.rsrc_schema, stored)
+          | Some { tbl_key_tracking = Untracked_key_change; _ } | None -> None)
+      in
+      let bound visible ~keyed ~attrs cond =
+        binds_unique_key ~keys:(unique_keys attrs) cond ~column:(fun { cname; tname; cpos = _ } ->
+          visible
+          |> List.mapi (fun index (name, attrs, stored) ->
+            if Option.map_default (equal_table_name name) true tname
+            then List.map (fun (attr : attr) -> index, attr.name, Tables.declared_type stored ~column_name:attr.name)
+                   (Schema.find_by_name attrs cname)
+            else [])
+          |> List.concat
+          |> (function
+            | [ index, name, declared ] when index = keyed -> `Keyed (name, declared)
+            | [ index, _, declared ] when index > keyed -> `Fixed declared
+            | [] | [ _ ] | _ :: _ :: _ -> `Unknown))
+      in
+      Option.map_default (fun ((_, base_attrs, _) as base) ->
+        let rec joined visible = function
+          | [] -> bound visible ~keyed:(List.length visible - 1) ~attrs:base_attrs where
+          | { From.src; kind = Inner | Left; cond = On e; pos = _ } :: rest ->
+            Option.map_default (fun ((_, attrs, _) as right) ->
+              let visible = right :: visible in
+              bound visible ~keyed:0 ~attrs e && joined visible rest) false (instance src)
+          | { kind = Inner | Left | Right | Full | Straight; cond = On _ | Default | Natural | Using _; _ } :: _ -> false
+        in
+        joined [base] joins) false (instance base)
+    in
+    let may_expand_row =
+      List.filter_map (fun c -> match c.value with Expr ({ value; _ }, _) -> Some value | All | AllOf _ -> None) projection
+      @ group @ List.map fst order
+      |> List.exists (expr_exists (function
+        | Fun { callee; _ } -> (match Dialect.Semantic.call_rows callee with `Any_number -> true | `One -> false)
+        | Value _ | Param _ | Inparam _ | Choices _ | InChoice _ | SelectExpr _ | Column _
+        | InTupleList _ | OptionActions _ | Case _ | Of_values _ -> false))
+    in
     match from, where with
+    | _ when may_expand_row ->
+      `Nat
     | None, None ->
       `One
     | None, Some _ ->
       `Zero_one
     | Some _, _ when group = [] && exists_grouping projection && not (exists_windowing projection) ->
       `One
-      (* TODO: analyse join types to determine if cardinality optimization can be done *)
-    | Some ((`Table t, _), []), Some w when matches_at_most_one_row ~env { Sql.table = t; alias = None } w ->
+    | Some ((`Table t, _), []), Some w when matches_at_most_one_row ~env ~from:resolved_from { Sql.table = t; alias = None } w ->
+      `Zero_one
+    | Some (_, _ :: _), Some w
+      when Option.map_default (fun from -> key_joins_keep_at_most_one_row from w) false resolved_from ->
       `Zero_one
     | Some _, _ ->
       `Nat
@@ -1614,7 +1688,10 @@ and eval_source env (x, alias) =
     { rsrc_schema = s3; rsrc_params = [];
       rsrc_tables = List.map (fun name -> Table_columns (name, s)) sources; rsrc_aliases = [];
       rsrc_dynamic = [];
-      rsrc_physical_table = if is_cte then None else Some { Sql.table = name; alias = alias_tn };
+      (* positional column aliases are not applied above, the columns still go by their table names *)
+      rsrc_physical_table =
+        if is_cte || Option.is_some (Stdlib.Option.bind alias (fun a -> a.column_aliases)) then None
+        else Some { Sql.table = name; alias = alias_tn };
       rsrc_annotations = no_stmt_annotations; rsrc_source_parameters = [] }
   | `ValueRows { row_constructor_list; row_order; row_limit; } ->
     (*
@@ -1792,7 +1869,7 @@ let annotate_select select attrs =
       | { value = Expr (loc, name); pos = col_pos } :: cols, a :: attrs ->
         let e = push_meta ~meta_of:(const None) a.meta loc.value in
         let t = a.domain in
-        loop ({ value = Expr ({ loc with value = Fun { fn_name = "insert_select"; kind = (F (Typ t, [Typ t])); parameters = [e]; over = None; fn_pos = loc.pos } }, name); pos = col_pos } :: acc) cols attrs
+        loop ({ value = Expr ({ loc with value = Fun { fn_name = "insert_select"; kind = (F (Typ t, [Typ t])); parameters = [e]; over = None; fn_pos = loc.pos; callee = Builtin_syntax } }, name); pos = col_pos } :: acc) cols attrs
       | _, [] | [], _ -> fail "Select cardinality doesn't match Insert"
     in
     loop [] cols attrs
@@ -1887,38 +1964,46 @@ let rec eval ~relation_binding (stmt:Sql.stmt) =
   | Create ({ value = name; _ } as located_name, Schema { schema; constraints; indexes }) ->
       let attrs = List.map Alter_action_attr.to_attr schema in
       let attrs = with_constraints attrs constraints in
-      let columns = List.map2 (fun (col : Alter_action_attr.t) attr ->
-        {
-          Tables.attr;
-          source_kind = Option.map (fun k -> k.value) col.kind;
-          default_sql = Alter_action_attr.default_sql col;
-        }
-      ) schema attrs in
+      let columns = List.map2 Tables.column_of_definition schema attrs in
       Tables.create name ~columns ~indexes ~constraints;
       [], [], Create name,
       { no_stmt_annotations with
         table_defs = [ located_name, List.map (fun (c : Alter_action_attr.t) -> c.name) schema ] }
   | Create (located_name, Like source) ->
+      let stored_source = Tables.get_stored source in
       let schema = List.map Alter_action_attr.from_attr (Tables.get_schema source) in
-      eval ~relation_binding (Create (located_name, Schema { schema; constraints = []; indexes = [] }))
+      let created = eval ~relation_binding (Create (located_name, Schema { schema; constraints = []; indexes = [] })) in
+      (* the attributes above keep the type kind, not the declared type *)
+      Tables.alter located_name.value (fun t ->
+        { t with
+          tbl_key_tracking = stored_source.tbl_key_tracking;
+          columns = List.map (fun (c : Tables.column) ->
+            { c with declared = Tables.declared_type stored_source ~column_name:(Tables.col_name c) }) t.columns });
+      created
   | Create ({ value = name; _ } as located_name, Select { value=select; _ }) ->
       let (schema, params, _, annotations) = eval_select_full empty_env select in
       let schema = attrs_only "CREATE TABLE AS SELECT cannot have dynamic columns" schema in
-      Tables.add (name, to_schema schema);
+      (* the new table gets the rows of the SELECT, not the keys of its sources *)
+      let column (attr : attr) =
+        let extra =
+          Constraints.filter (function
+            | Constraint.PrimaryKey | Unique | Composite _ -> false
+            | NotNull | Null | Autoincrement | OnConflict _ | WithDefault -> true)
+            attr.extra
+        in
+        { (Tables.column_of_attr { attr with extra }) with declared = Declared_type.of_query_column attr }
+      in
+      Tables.add_columns (name, List.map column (to_schema schema));
       [], params, Create name,
       { annotations with table_defs = (located_name, []) :: annotations.table_defs }
   | Alter { alter_table = name; alter_actions = actions; _ } ->
       List.iter (function
       | `Add (col,pos) ->
-        let source_kind = Option.map (fun k -> k.value) col.Alter_action_attr.kind in
-        let default_sql = Alter_action_attr.default_sql col in
-        Tables.alter_add name ~col:{ attr = Alter_action_attr.to_attr col; source_kind; default_sql } ~pos
+        Tables.alter_add name ~col:(Tables.column_of_definition col (Alter_action_attr.to_attr col)) ~pos
       | `Drop col ->
         Tables.alter_drop name ~col
       | `Change (oldcol,col,pos) ->
-        let source_kind = Option.map (fun k -> k.value) col.Alter_action_attr.kind in
-        let default_sql = Alter_action_attr.default_sql col in
-        Tables.alter_change name ~oldcol ~col:{ attr = Alter_action_attr.to_attr col; source_kind; default_sql } ~pos
+        Tables.alter_change name ~oldcol ~col:(Tables.column_of_definition col (Alter_action_attr.to_attr col)) ~pos
       | `RenameColumn (oldcol,newcol) ->
         Tables.rename_column name ~old_name:oldcol ~new_name:newcol
       | `RenameTable new_name ->
@@ -1937,7 +2022,10 @@ let rec eval ~relation_binding (stmt:Sql.stmt) =
         Tables.index_drop name ~index_name
       | `RenameIndex (old_name, new_name) ->
         Tables.index_rename name ~old_name ~new_name
-      | `AddConstraint _ | `DropConstraint _ | `AlterCheck _ | `Cache _ | `NoCache _
+      | `DropConstraint _ ->
+        (* constraint names are not kept, so the dropped one may be any PK/UNIQUE *)
+        Tables.mark_untracked_key_change name
+      | `AddConstraint _ | `AlterCheck _ | `Cache _ | `NoCache _
       | `DropPartition _ | `TruncatePartition _ | `TruncateAllPartitions | `ExchangePartition _ | `ReorganizePartition _
       | `AddPartition _ | `PartitionBy _ | `RemovePartitioning | `SetTiflashReplica _
       | `AutoIncrement _ | `AutoRandomBase _ | `AutoIdCache _ | `ShardRowIdBits _
@@ -1988,6 +2076,11 @@ let rec eval ~relation_binding (stmt:Sql.stmt) =
       let cols = List.map (fun x -> x.collated) ci_cols in
       Schema.project cols (Tables.get_schema ci_table) |> ignore;
       Tables.index_add ci_table ~index_name:ci_name ~kind:ci_kind ~cols;
+      (* equality compares under the column collation, which an explicitly collated unique index need not share *)
+      (match ci_kind with
+       | Unique_idx when List.exists (fun c -> Option.is_some c.collation) ci_cols ->
+         Tables.mark_untracked_key_change ci_table
+       | Unique_idx | Plain_idx | Fulltext_idx | Spatial_idx -> ());
       [], [], CreateIndex ci_name, no_stmt_annotations
   | Insert { target=table; action=`Values (names, values); on_conflict_clause; _ } ->
     let expect = values_or_all table names in

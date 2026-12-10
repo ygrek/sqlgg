@@ -18,7 +18,16 @@
     in
     List.filter_map param l, List.mem (`Limit,`Const 1) l
 
-  let call name parameters = fn name (Function.lookup name (List.length parameters)) parameters
+  let call ?callee name parameters = fn ?callee name (Function.lookup name (List.length parameters)) parameters
+
+  (* plain name(args) may call a routine of that name; *, DISTINCT or ORDER BY make it the aggregate *)
+  let ordered_agg name with_order_kind (callee, parameters) order =
+    let callee =
+      match order with
+      | [] -> callee
+      | _ :: _ -> Builtin_syntax
+    in
+    fn ~callee name (Agg (With_order { with_order_kind; order })) parameters
 
   let arith name ret e1 e2 = fn name (Arith (Source_type.depends ret)) [e1; e2]
 %}
@@ -31,6 +40,7 @@
 %token <Sql.shared_query_ref_id> SHARED_QUERY_REF
 %token <int> LCURLY RCURLY
 %token <string> INTERVAL_UNIT (* interval unit keyword or function *)
+%token <string> DATETIME_ROUTINE
 %token LPAREN RPAREN COMMA EOF DOT NULL
 %token CONFLICT_ALGO
 %token SELECT INSERT OR INTO CREATE UPDATE VIEW TABLE VALUES WHERE ASTERISK DISTINCT ALL ANY SOME
@@ -756,23 +766,32 @@ c_expr_:
     | p=param t=preceded(DOUBLECOLON, manual_type)? { Param (make_param ~id:{ p with pos=($startofs, $endofs) } ~typ:(Stdlib.Option.value ~default:(Source_type.depends Any) t), Meta.empty())  }
     | LCURLY e=expr RCURLY QSTN { OptionActions ({ choice=e; pos=(($startofs, $endofs), ($startofs + 1, $endofs - 2)); kind = BoolChoices}) }
     | p=param parser_state_ident LCURLY l=choices c2=RCURLY { let { value; pos=(p1,_p2) } = p in Choices ({ value; pos = (p1,c2+1)},l) }
-    | SUBSTRING LPAREN s=expr FROM p=expr FOR n=expr RPAREN
-    | SUBSTRING LPAREN s=expr COMMA p=expr COMMA n=expr RPAREN { call "substring" [s;p;n] }
-    | SUBSTRING LPAREN s=expr either(FROM,COMMA) p=expr RPAREN { call "substring" [s;p] }
-    | REPLACE LPAREN s=expr COMMA from=expr COMMA to_=expr RPAREN { call "replace" [s;from;to_] }
-    | DATE LPAREN e=expr RPAREN { call "date" [e] }
-    | TIME LPAREN e=expr RPAREN { call "time" [e] }
-    | f=INTERVAL_UNIT LPAREN e=expr RPAREN { call f [e] }
+    | SUBSTRING LPAREN s=expr FROM p=expr n=preceded(FOR, expr)? RPAREN { call "substring" (s :: p :: Prelude.option_list n) }
+    | SUBSTRING LPAREN s=expr COMMA p=expr n=preceded(COMMA, expr)? RPAREN { call ~callee:Ordinary_call "substring" (s :: p :: Prelude.option_list n) }
+    | REPLACE LPAREN s=expr COMMA from=expr COMMA to_=expr RPAREN { call ~callee:Ordinary_call "replace" [s;from;to_] }
+    | DATE LPAREN e=expr RPAREN { call ~callee:Ordinary_call "date" [e] }
+    | TIME LPAREN e=expr RPAREN { call ~callee:Ordinary_call "time" [e] }
+    | f=INTERVAL_UNIT LPAREN e=expr RPAREN { call ~callee:Ordinary_call f [e] }
     | EXTRACT LPAREN interval_unit FROM e=expr RPAREN { call "extract" [e] }
     | DEFAULT LPAREN a=attr_name RPAREN { fn "default" fun_identity [Column (make_collated ~collated:a ())] }
     | CONVERT LPAREN e=expr USING ident RPAREN { e }
     | CONVERT LPAREN e=expr COMMA f=cast_as RPAREN { f e }
     | GROUP_CONCAT LPAREN p=func_params order=loption(order) preceded(SEPARATOR, TEXT)? RPAREN
-      { fn "group_concat" (Agg (With_order { with_order_kind = Group_concat; order })) p }
+      { ordered_agg "group_concat" Group_concat p order }
     | JSON_ARRAYAGG LPAREN p=func_params order=loption(order) limit_t? RPAREN
-      { fn "json_arrayagg" (Agg (With_order { with_order_kind = Json_arrayagg; order })) p }
+      { ordered_agg "json_arrayagg" Json_arrayagg p order }
     | CAST LPAREN e=expr AS f=cast_as RPAREN { f e }
-    | f=func_name LPAREN p=func_params RPAREN { call f.tn p }
+    | f=func_name LPAREN p=func_params RPAREN
+      {
+        let callee =
+          match f.db, Parser_state.extract_source ($startofs(f), $endofs(f)) with
+          (* Keep the quotes: "coalesce"(...) is a routine, not the SQL expression COALESCE(...). *)
+          | None, Some name when List.mem (String.lowercase_ascii name) ["coalesce"; "nullif"; "greatest"; "least"] ->
+            Builtin_syntax
+          | (Some _ | None), (Some _ | None) -> fst p
+        in
+        call ~callee f.tn (snd p)
+      }
     | EXISTS LPAREN select=select_stmt RPAREN { fn "exists" (F (Typ (strict Bool), [Typ (depends Any)])) [SelectExpr (select,`Exists)] }
     | CASE initial_expr=expr? branches_list=nonempty_list(case_branch) else_expr=preceded(ELSE,expr)? END
       {
@@ -784,10 +803,10 @@ c_expr_:
         Sql.Case (Sql.make_located
           ~value:case_record ~pos:($startofs, $endofs))
       }
-    | IF LPAREN e1=expr COMMA e2=expr COMMA e3=expr RPAREN { fn "if" (F (Var 0, [Typ (depends Bool); Var 0; Var 0])) [e1;e2;e3] }
+    | IF LPAREN e1=expr COMMA e2=expr COMMA e3=expr RPAREN { fn ~callee:Ordinary_call "if" (F (Var 0, [Typ (depends Bool); Var 0; Var 0])) [e1;e2;e3] }
     | w=window_function OVER spec=window_spec { w spec }
     | f=func_name LPAREN p=func_params RPAREN OVER w=window_spec
-        { fn ~over:w f.tn (Function.lookup_agg f.tn (List.length p)) p }
+        { fn ~over:w f.tn (Function.lookup_agg f.tn (List.length (snd p))) (snd p) }
 values_stmt1: 
   | VALUES expr_list=commas(preceded(ROW, delimited(LPAREN, expr_list, RPAREN))) { RowExprList expr_list }
   | VALUES id=PARAM DOUBLECOLON types=sequence(manual_type) { RowParam { id={ id with pos=($startofs, $endofs) } ; types; values_start_pos = $startofs  } }
@@ -846,7 +865,8 @@ choice: parser_state_normal value=ident? e=choice_body?
   }
 choices: separated_nonempty_list(pair(parser_state_ident,NUM_BIT_OR),choice) { $1 }
 
-datetime_value: | DATETIME_FUNC | DATETIME_FUNC LPAREN INTEGER? RPAREN { Value { collated=(strict Datetime); collation=None; } }
+datetime_value: | DATETIME_FUNC | DATETIME_FUNC LPAREN INTEGER? RPAREN | DATETIME_ROUTINE { Value { collated=(strict Datetime); collation=None; } }
+                | name=DATETIME_ROUTINE LPAREN INTEGER? RPAREN { fn ~callee:Ordinary_call name (F (Typ (strict Datetime), [])) [] }
 
 literal_value:
     | TEXT c=collate_opt { Value { collated=(strict (StringLiteral $1)); collation=c; } }
@@ -866,9 +886,11 @@ single_literal_value:
     | MINUS FLOAT   { Value { collated=(strict (FloatingLiteral $2)); collation=None; } }
 
 expr_list: l=commas(expr) { l }
-func_params: DISTINCT? l=expr_list { l }
-           | ASTERISK { [] }
-           | (* *) { [] }
+(* only an aggregate takes * or DISTINCT *)
+func_params: l=expr_list { Ordinary_call, l }
+           | DISTINCT l=expr_list { Builtin_syntax, l }
+           | ASTERISK { Builtin_syntax, [] }
+           | (* *) { Ordinary_call, [] }
 numeric_bin_op: PLUS | MINUS | ASTERISK | MOD | NUM_BIT_OR | NUM_BIT_AND | NUM_BIT_SHIFT { }
 comparison_op: 
     | EQUAL { Comp_equal }
@@ -904,14 +926,17 @@ decimal_type:
                       | None -> Decimal { precision = None; scale = None}
                   }
 
-(* expr_sql_type_flavor returns Type.kind for use in CAST *)
+(* expr_sql_type_flavor returns Source_type.kind, CAST takes its Type.kind *)
 expr_sql_type_flavor:
-                 | binary { Blob }
-                 | NATIONAL? text VARYING? charset? { Text }
-                 | T_BOOLEAN { Bool }
-                 | T_DATETIME | DATE | TIME | TIMESTAMP { Datetime }
-                 | T_UUID { Blob }
-                 | T_JSON { Json }
+                 | binary { Source_type.(Blob Binary) }
+                 | NATIONAL? text VARYING? charset? { Source_type.Infer Text }
+                 | T_BOOLEAN { Source_type.Infer Bool }
+                 | T_DATETIME { Source_type.(Datetime PlainDatetime) }
+                 | DATE { Source_type.(Datetime Date) }
+                 | TIME { Source_type.(Datetime Time) }
+                 | TIMESTAMP { Source_type.(Datetime Timestamp) }
+                 | T_UUID { Source_type.(Blob Uuid) }
+                 | T_JSON { Source_type.Infer Json }
 
 %inline lob_size(PLAIN, TINY, MEDIUM, LONG):
   | PLAIN  { None }
@@ -940,7 +965,7 @@ sql_type_flavor_plain:
   | T_DOUBLE PRECISION? { Source_type.Float Double }
   | f=blob_plain                                        { Source_type.Blob f }
   | NATIONAL? f=text_plain charset?                     { Source_type.Text f }
-  | t=expr_sql_type_flavor { Source_type.Infer t }
+  | t=expr_sql_type_flavor { t }
   | ENUM ctors=sequence(TEXT) charset? { Source_type.Infer (make_enum_kind ctors) }
   | name=ident { Source_type.Infer (User_types.get name) }
 
@@ -1013,9 +1038,9 @@ located_sql_type: t=sql_type { make_located ~value:t ~pos:($startofs, $endofs) }
 
 cast_sql_type:
         | t=decimal_type { t }
-        | t=expr_sql_type_flavor { t }
-        | t=expr_sql_type_flavor LPAREN INTEGER RPAREN { t }
-        | t=expr_sql_type_flavor LPAREN INTEGER COMMA INTEGER RPAREN { t }
+        | t=expr_sql_type_flavor { Source_type.kind_to_type_kind t }
+        | t=expr_sql_type_flavor LPAREN INTEGER RPAREN { Source_type.kind_to_type_kind t }
+        | t=expr_sql_type_flavor LPAREN INTEGER COMMA INTEGER RPAREN { Source_type.kind_to_type_kind t }
         | T_FLOAT { Float }
         | T_DOUBLE PRECISION? { Float }
         | blob_plain | T_VARBINARY int_arg? { Blob }

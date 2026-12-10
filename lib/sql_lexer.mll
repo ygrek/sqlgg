@@ -233,9 +233,9 @@ let keywords =
    "enforced", ENFORCED "enforced";
   ] in (* more *)
   k := !k @ List.map (fun s -> s, INTERVAL_UNIT s) [ "microsecond"; "second"; "minute"; "hour"; "day"; "week"; "month"; "quarter"; "year" ];
+  k := !k @ List.map (fun s -> s, DATETIME_ROUTINE s) ["now"; "getdate"];
   let all token l = k := !k @ List.map (fun x -> x,token) l in
-  all DATETIME_FUNC ["current_date";"current_timestamp";"current_time";"localtime";"localtimestamp";"now";];
-  all DATETIME_FUNC ["getdate"]; (* mssql? *)
+  all DATETIME_FUNC ["current_date";"current_timestamp";"current_time";"localtime";"localtimestamp"];
   all CONFLICT_ALGO ["ignore"; "abort"; "fail"; "rollback"];
   all LIKE_OP ["glob";"regexp";"match"];
   all AUTOINCREMENT ["autoincrement";"auto_increment"];

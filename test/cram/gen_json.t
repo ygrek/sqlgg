@@ -128,7 +128,11 @@ picks its own placeholder syntax:
               ],
               "collation": null
             },
-            "default_sql": null
+            "default_sql": null,
+            "declared": [
+              "Declared",
+              { "family": "Integer", "collation": "Default_collation" }
+            ]
           },
           {
             "attr": {
@@ -141,7 +145,11 @@ picks its own placeholder syntax:
               "collated": [ "Text", [ "PlainText", null ] ],
               "collation": null
             },
-            "default_sql": null
+            "default_sql": null,
+            "declared": [
+              "Declared",
+              { "family": "Text", "collation": "Default_collation" }
+            ]
           }
         ],
         "tbl_charset": null,

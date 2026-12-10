@@ -9,15 +9,15 @@ Droppable PK join / non-unique key / table referenced in WHERE.
   $ ocamlfind ocamlc -package unix,sqlgg.traits -I . -linkpkg -o run.exe basic.cmo print_impl.cmo run.ml
   $ ./run.exe
   === basic/ok: pick id -> join dropped ===
-  [MOCK SELECT] Connection type: [> `RO ]
+  [MOCK SELECT_ONE_MAYBE] Connection type: [> `RO ]
   [MOCK] PREPARE[1]: SELECT u.id FROM users u WHERE u.id = ?
   [SQL] SELECT u.id FROM users u WHERE u.id = 1
-  [MOCK] Returning 0 rows
+  [MOCK] Returning no rows
   === basic/ok: pick bio -> join present ===
-  [MOCK SELECT] Connection type: [> `RO ]
+  [MOCK SELECT_ONE_MAYBE] Connection type: [> `RO ]
   [MOCK] PREPARE[2]: SELECT p.bio FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?
   [SQL] SELECT p.bio FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = 1
-  [MOCK] Returning 0 rows
+  [MOCK] Returning no rows
   === basic/nonuniq: pick id -> join kept (non-unique key) ===
   [MOCK SELECT] Connection type: [> `RO ]
   [MOCK] PREPARE[3]: SELECT u.id FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.id = ?
